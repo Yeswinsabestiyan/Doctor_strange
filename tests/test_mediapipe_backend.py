@@ -133,6 +133,33 @@ class TestMediaPipeBackend(unittest.TestCase):
             self.assertIn("DETECTOR COMPARISON", text)
             self.assertGreater(m_a.ward_curl_gap, 0.3)
 
+    def test_zero_presence_landmarks_not_dropped_and_visualizer_renders(self) -> None:
+        from tracking_visualizer import TrackingVisualizer
+
+        fake_lm = _FakeLandmarker()
+        det = MediaPipeHandDetector(_landmarker=fake_lm, ema_alpha=1.0)
+        pts = make_mystic_pose("ELDRITCH_SHIELD", scale=95.0)
+        lms = _pts_to_norm_lms(pts)
+        for lm in lms:
+            lm.presence = 0.0
+            lm.visibility = 0.0
+        fake_lm.next_result = _FakeMPResult(
+            hand_landmarks=[lms],
+            handedness=[[_FakeCategory("Right", 0.91)]],
+        )
+        hands = det.detect(np.zeros((480, 640, 3), dtype=np.uint8), timestamp_ms=10)
+        self.assertEqual(len(hands), 1)
+        self.assertAlmostEqual(hands[0].confidence, 0.91, places=4)
+
+        vis = TrackingVisualizer()
+        out = vis.render(np.zeros((480, 640, 3), dtype=np.uint8), hands)
+        self.assertEqual(out.shape, (480, 640, 3))
+        self.assertGreater(int(out.sum()), 0)
+
+        vis.show_legend = False
+        out_no_legend = vis.render(np.zeros((480, 640, 3), dtype=np.uint8), [])
+        self.assertEqual(out_no_legend.shape, (480, 640, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

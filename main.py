@@ -31,6 +31,7 @@ from pose_classifier import (
     MysticSpell,
 )
 from test_model import draw_hand_annotations
+from tracking_visualizer import run_tracking_demo
 
 
 @dataclass
@@ -785,6 +786,12 @@ def run_app(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Doctor Strange YOLO Hand Gesture Magic")
     parser.add_argument(
+        "--mode",
+        default="magic",
+        choices=["magic", "tracking", "test-model"],
+        help="Application mode: magic (gesture magic), tracking (hand tracking viz), test-model (YOLO test)",
+    )
+    parser.add_argument(
         "--backend",
         default="yolo",
         choices=DETECTOR_BACKENDS,
@@ -817,21 +824,41 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    diag = bool(args.diagnostic)
-    ok = run_app(
-        model_path=args.model,
-        camera_index=args.camera,
-        conf=args.conf,
-        debounce_frames=args.debounce,
-        ema_alpha=args.ema,
-        sensitivity=args.sensitivity,
-        show_debug=args.debug or diag,
-        show_effects=not args.no_effects,
-        show_splash=not (args.no_splash or diag),
-        show_test_panel=args.test_mode or diag,
-        calibrated_model_path=args.calibrated_model,
-        backend=args.backend,
-    )
+    if args.mode == "tracking":
+        # Tracking visualization mode - uses MediaPipe with visualizer
+        ok = run_tracking_demo(
+            camera_index=args.camera,
+            model_path=args.model or "assets/hand_landmarker.task",
+            conf=args.conf,
+            ema_alpha=args.ema,
+            max_det=2,
+            running_mode="VIDEO",
+        )
+    elif args.mode == "test-model":
+        # YOLO model test mode
+        from test_model import run_model_test
+        ok = run_model_test(
+            model_path=args.model or "best.pt",
+            camera_index=args.camera,
+            conf=args.conf,
+        )
+    else:
+        # Magic mode (default)
+        diag = bool(args.diagnostic)
+        ok = run_app(
+            model_path=args.model,
+            camera_index=args.camera,
+            conf=args.conf,
+            debounce_frames=args.debounce,
+            ema_alpha=args.ema,
+            sensitivity=args.sensitivity,
+            show_debug=args.debug or diag,
+            show_effects=not args.no_effects,
+            show_splash=not (args.no_splash or diag),
+            show_test_panel=args.test_mode or diag,
+            calibrated_model_path=args.calibrated_model,
+            backend=args.backend,
+        )
     raise SystemExit(0 if ok else 1)
 
 

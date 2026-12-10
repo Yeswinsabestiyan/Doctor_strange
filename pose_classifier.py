@@ -416,12 +416,14 @@ class MysticPoseClassifier:
         mirror_max_wrist_dist_norm: float = 4.2,
         enable_stage2_only: bool = False,
         calibrated_model: Optional[CalibratedPoseModel] = None,
+        exclude_mystical_channeling: bool = True,
     ) -> None:
         self.min_confidence = min_confidence
         self.min_margin = min_margin
         self.mirror_max_wrist_dist_norm = mirror_max_wrist_dist_norm
         self.enable_stage2_only = enable_stage2_only
         self.calibrated_model = calibrated_model
+        self.exclude_mystical_channeling = exclude_mystical_channeling
 
     def score_single_hand(self, feat: HandPoseFeatures) -> tuple[dict[MysticSpell, float], float, float]:
         """Compute reference-aligned heuristic scores in [0, 1] for single-hand poses."""
@@ -486,7 +488,7 @@ class MysticPoseClassifier:
             MysticSpell.SLING_RING: sling_conf,
             MysticSpell.ASTRAL_PROJECTION: astral_conf,
             MysticSpell.ELDRITCH_SHIELD: shield_conf,
-            MysticSpell.MYSTICAL_CHANNELING: channel_conf,
+            MysticSpell.MYSTICAL_CHANNELING: 0.0 if self.exclude_mystical_channeling else channel_conf,
         }
         return scores, mirror_hand_conf, fist_conf
 
@@ -545,6 +547,8 @@ class MysticPoseClassifier:
             vec = extract_frame_feature_vector(detections)
             probs = self.calibrated_model.predict_proba(vec)
             cal_scores = {sp: float(probs.get(sp, 0.0)) for sp in SIX_SPELLS}
+            if self.exclude_mystical_channeling:
+                cal_scores[MysticSpell.MYSTICAL_CHANNELING] = 0.0
             if len(detections) < 2:
                 cal_scores[MysticSpell.MIRROR_DIMENSION] = 0.0
             none_prob = float(probs.get(MysticSpell.NONE, 0.0))

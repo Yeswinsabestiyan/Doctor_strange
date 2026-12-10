@@ -112,7 +112,7 @@ class TestCalibrationAndDiagnostics(unittest.TestCase):
             self.assertGreaterEqual(summary["train_fit_accuracy"], 0.90)
 
             reloaded = CalibratedPoseModel.load(model_path)
-            clf = MysticPoseClassifier(calibrated_model=reloaded)
+            clf = MysticPoseClassifier(calibrated_model=reloaded, exclude_mystical_channeling=False)
             report = evaluate_validation_samples(val_samples, clf, debounce_frames=3)
 
             self.assertGreaterEqual(report.overall_accuracy, 0.90)

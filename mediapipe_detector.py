@@ -17,6 +17,25 @@ from detector import (
     compute_palm_size,
 )
 
+# Standard 21-landmark hand skeleton connections (MediaPipe hand landmarks)
+HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
+    # Thumb
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    # Index
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    # Middle
+    (0, 9), (9, 10), (10, 11), (11, 12),
+    # Ring
+    (0, 13), (13, 14), (14, 15), (15, 16),
+    # Pinky
+    (0, 17), (17, 18), (18, 19), (19, 20),
+    # Palm bridge (MCP joints)
+    (5, 9), (9, 13), (13, 17),
+)
+
+FINGERTIP_INDICES: tuple[int, ...] = (4, 8, 12, 16, 20)  # thumb, index, middle, ring, pinky tips
+PALM_CENTER_INDICES: tuple[int, ...] = (0, 5, 9, 13, 17)  # wrist + 4 MCPs
+
 HAND_LANDMARKER_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
     "hand_landmarker/float16/1/hand_landmarker.task"
@@ -36,12 +55,26 @@ def ensure_hand_landmarker_model(model_path: str | Path = DEFAULT_TASK_PATH) -> 
 
 
 @dataclass
+class HandWorldLandmarks:
+    """World-space 3D landmarks for a detected hand (meters, origin at wrist)."""
+    landmarks: np.ndarray      # (21, 3) - x, y, z in meters
+    confidence: float          # overall hand presence confidence
+    handedness: Optional[str]  # 'Left' or 'Right'
+    handedness_score: float
+
+
+@dataclass
 class _MPHandTrack:
     hand_id: int
     smoothed_keypoints: np.ndarray
+    raw_keypoints: np.ndarray
     palm_center: tuple[float, float]
     palm_size: float
     missed_frames: int = 0
+    handedness: Optional[str] = None
+    handedness_score: float = 1.0
+    last_world_landmarks: Optional[HandWorldLandmarks] = None
+    keypoint_confs: Optional[np.ndarray] = None
 
 
 class MediaPipeHandDetector:
@@ -116,6 +149,7 @@ class MediaPipeHandDetector:
                 Optional[np.ndarray],
                 Optional[str],
                 Optional[float],
+                Optional[HandWorldLandmarks],
             ]
         ],
     ) -> list[HandDetection]:
@@ -126,13 +160,13 @@ class MediaPipeHandDetector:
             return []
 
         candidates = []
-        for pts, score, bbox, kpt_conf, handedness, h_score in raw_hands:
+        for pts, score, bbox, kpt_conf, handedness, h_score, world_lms in raw_hands:
             arr = np.asarray(pts, dtype=np.float32)
             if arr.shape != (21, 2):
                 continue
             center = compute_palm_center(arr)
             size = compute_palm_size(arr)
-            candidates.append((arr, float(score), bbox, kpt_conf, handedness, h_score, center, size))
+            candidates.append((arr, float(score), bbox, kpt_conf, handedness, h_score, world_lms, center, size))
 
         if not candidates:
             for track in self._tracks.values():
@@ -144,9 +178,15 @@ class MediaPipeHandDetector:
         matched_pairs: list[tuple[int, int]] = []
         if unmatched_tracks:
             pairs = []
-            for c_idx, (_, _, _, _, _, _, c_center, c_size) in enumerate(candidates):
+            for c_idx, (_, _, _, _, c_handedness, _, _, c_center, c_size) in enumerate(candidates):
                 for t_id in unmatched_tracks:
                     track = self._tracks[t_id]
+                    # Use handedness as strong prior for identity: prefer matching same handedness
+                    handedness_match = (
+                        c_handedness is not None
+                        and track.handedness is not None
+                        and c_handedness == track.handedness
+                    )
                     dist = float(
                         np.hypot(
                             c_center[0] - track.palm_center[0],
@@ -155,7 +195,9 @@ class MediaPipeHandDetector:
                     )
                     max_jump = max(140.0, 2.5 * max(track.palm_size, c_size, 1.0))
                     if dist <= max_jump:
-                        pairs.append((dist, c_idx, t_id))
+                        # Prefer same-handedness matches by reducing effective distance
+                        effective_dist = dist * (0.7 if handedness_match else 1.0)
+                        pairs.append((effective_dist, c_idx, t_id))
 
             pairs.sort(key=lambda item: item[0])
             used_candidates: set[int] = set()
@@ -172,15 +214,20 @@ class MediaPipeHandDetector:
         candidate_to_track = dict(matched_pairs)
         detections: list[HandDetection] = []
 
-        for c_idx, (raw_pts, score, bbox, kpt_conf, handedness, h_score, _, _) in enumerate(candidates):
+        for c_idx, (raw_pts, score, bbox, kpt_conf, handedness, h_score, world_lms, _, _) in enumerate(candidates):
             if c_idx in candidate_to_track:
                 t_id = candidate_to_track[c_idx]
                 track = self._tracks[t_id]
                 smoothed = apply_ema(track.smoothed_keypoints, raw_pts, self.ema_alpha)
                 track.smoothed_keypoints = smoothed
+                track.raw_keypoints = raw_pts.copy()
                 track.palm_center = compute_palm_center(smoothed)
                 track.palm_size = compute_palm_size(smoothed)
                 track.missed_frames = 0
+                track.handedness = handedness
+                track.handedness_score = h_score
+                track.keypoint_confs = kpt_conf
+                track.last_world_landmarks = world_lms
             else:
                 t_id = self._next_hand_id
                 self._next_hand_id += 1
@@ -188,9 +235,14 @@ class MediaPipeHandDetector:
                 track = _MPHandTrack(
                     hand_id=t_id,
                     smoothed_keypoints=smoothed,
+                    raw_keypoints=raw_pts.copy(),
                     palm_center=compute_palm_center(smoothed),
                     palm_size=compute_palm_size(smoothed),
                     missed_frames=0,
+                    handedness=handedness,
+                    handedness_score=h_score,
+                    last_world_landmarks=world_lms,
+                    keypoint_confs=kpt_conf,
                 )
                 self._tracks[t_id] = track
 
@@ -220,9 +272,17 @@ class MediaPipeHandDetector:
         for t_id in expired:
             del self._tracks[t_id]
 
-    def process_mp_result(self, result: Any, width: int, height: int) -> list[HandDetection]:
-        """Convert MediaPipe HandLandmarkerResult into tracked HandDetections."""
+    def process_mp_result(
+        self,
+        result: Any,
+        width: int,
+        height: int,
+        min_hand_conf: float = 0.4,
+        min_landmark_conf: float = 0.3,
+    ) -> list[HandDetection]:
+        """Convert MediaPipe HandLandmarkerResult into tracked HandDetections with world landmarks."""
         hand_lms_list = getattr(result, "hand_landmarks", None) or []
+        hand_world_lms_list = getattr(result, "hand_world_landmarks", None) or []
         if not hand_lms_list:
             return self._associate_tracks([])
 
@@ -239,18 +299,25 @@ class MediaPipeHandDetector:
             if not np.any(pts):
                 continue
 
-            # Extract per-landmark confidence if visibility/presence is populated
+            # Extract per-landmark confidence if visibility/presence is populated.
+            # MediaPipe Tasks NormalizedLandmark defaults presence/visibility to 0.0 when unpopulated.
             confs = []
-            has_conf = False
+            has_positive_conf = False
             for lm in lms[:21]:
                 pres = getattr(lm, "presence", None)
                 vis = getattr(lm, "visibility", None)
-                val = pres if pres is not None else vis
-                if val is not None:
-                    has_conf = True
+                val = pres if (pres is not None and float(pres) > 0.0) else vis
+                if val is not None and float(val) > 0.0:
+                    has_positive_conf = True
                     confs.append(float(val))
                 else:
                     confs.append(1.0)
+
+            kpt_conf_arr = np.array(confs, dtype=np.float32)
+
+            # Confidence-based rejection only when landmark confidences are actually populated
+            if has_positive_conf and float(np.mean(kpt_conf_arr)) < min_landmark_conf:
+                continue
 
             handedness_name: Optional[str] = None
             handedness_score = 1.0
@@ -259,28 +326,50 @@ class MediaPipeHandDetector:
                 handedness_name = getattr(cat, "category_name", None) or getattr(cat, "display_name", None)
                 handedness_score = float(getattr(cat, "score", 1.0))
 
+            overall_conf = handedness_score
+            if overall_conf < min_hand_conf:
+                continue
+
             x1, y1 = float(np.min(pts[:, 0])), float(np.min(pts[:, 1]))
             x2, y2 = float(np.max(pts[:, 0])), float(np.max(pts[:, 1]))
-            kpt_conf_arr = (
-                np.array(confs, dtype=np.float32)
-                if has_conf
-                else np.full(21, handedness_score, dtype=np.float32)
-            )
+
+            # Extract world landmarks if available
+            world_landmarks = None
+            if idx < len(hand_world_lms_list) and hand_world_lms_list[idx]:
+                w_lms = hand_world_lms_list[idx]
+                if len(w_lms) >= 21:
+                    world_pts = np.array(
+                        [[float(lm.x), float(lm.y), float(lm.z)] for lm in w_lms[:21]],
+                        dtype=np.float32,
+                    )
+                    world_landmarks = HandWorldLandmarks(
+                        landmarks=world_pts,
+                        confidence=overall_conf,
+                        handedness=handedness_name,
+                        handedness_score=handedness_score,
+                    )
 
             raw_hands.append(
                 (
                     pts,
-                    handedness_score,
+                    overall_conf,
                     (x1, y1, x2, y2),
                     kpt_conf_arr,
                     handedness_name,
                     handedness_score,
+                    world_landmarks,
                 )
             )
 
         return self._associate_tracks(raw_hands)
 
-    def detect(self, frame: np.ndarray, timestamp_ms: Optional[int] = None) -> list[HandDetection]:
+    def detect(
+        self,
+        frame: np.ndarray,
+        timestamp_ms: Optional[int] = None,
+        min_hand_conf: float = 0.4,
+        min_landmark_conf: float = 0.3,
+    ) -> list[HandDetection]:
         """Run MediaPipe Hand Landmarker on a BGR frame and return HandDetections."""
         if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
             return self._associate_tracks([])
@@ -305,4 +394,10 @@ class MediaPipeHandDetector:
         else:
             result = self._landmarker.detect(mp_image)
 
-        return self.process_mp_result(result, width=w, height=h)
+        return self.process_mp_result(
+            result,
+            width=w,
+            height=h,
+            min_hand_conf=min_hand_conf,
+            min_landmark_conf=min_landmark_conf,
+        )

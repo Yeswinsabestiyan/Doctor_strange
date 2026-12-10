@@ -233,12 +233,19 @@ class TestMysticPoseClassifier(unittest.TestCase):
             self.assertGreaterEqual(shield.confidence, 0.65)
 
             channel, _ = self.clf.classify_frame([wrap_hand(make_mystic_pose("MYSTICAL_CHANNELING", scale=scale))])
+            self.assertEqual(channel.scores[MysticSpell.MYSTICAL_CHANNELING], 0.0)
+            self.assertNotEqual(channel.spell, MysticSpell.MYSTICAL_CHANNELING)
+
+        opt_in_clf = MysticPoseClassifier(exclude_mystical_channeling=False)
+        for scale in (55.0, 100.0, 165.0):
+            channel, _ = opt_in_clf.classify_frame([wrap_hand(make_mystic_pose("MYSTICAL_CHANNELING", scale=scale))])
             self.assertEqual(channel.spell, MysticSpell.MYSTICAL_CHANNELING)
             self.assertGreaterEqual(channel.confidence, 0.60)
 
     def test_ward_seal_vs_mystical_channeling_separation(self) -> None:
-        ward, _ = self.clf.classify_frame([wrap_hand(make_mystic_pose("WARD_SEAL"))])
-        channel, _ = self.clf.classify_frame([wrap_hand(make_mystic_pose("MYSTICAL_CHANNELING"))])
+        opt_in_clf = MysticPoseClassifier(exclude_mystical_channeling=False)
+        ward, _ = opt_in_clf.classify_frame([wrap_hand(make_mystic_pose("WARD_SEAL"))])
+        channel, _ = opt_in_clf.classify_frame([wrap_hand(make_mystic_pose("MYSTICAL_CHANNELING"))])
 
         self.assertEqual(ward.spell, MysticSpell.WARD_SEAL)
         self.assertGreater(
