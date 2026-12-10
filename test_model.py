@@ -27,6 +27,15 @@ HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
 )
 
 
+FINGERTIP_LABELS: dict[int, str] = {
+    4: "T",
+    8: "I",
+    12: "M",
+    16: "R",
+    20: "P",
+}
+
+
 def draw_hand_annotations(
     frame: np.ndarray,
     keypoints_xy: np.ndarray,
@@ -34,8 +43,9 @@ def draw_hand_annotations(
     box_xyxy: Optional[np.ndarray] = None,
     keypoint_confs: Optional[np.ndarray] = None,
     kpt_conf_threshold: float = 0.2,
+    show_kpt_details: bool = False,
 ) -> np.ndarray:
-    """Draw 21 hand keypoints, skeleton links, optional bbox, and detection confidence."""
+    """Draw 21 hand keypoints, skeleton links, optional bbox, and keypoint diagnostics."""
     if keypoints_xy.shape[0] < 21:
         return frame
 
@@ -45,7 +55,7 @@ def draw_hand_annotations(
         if x <= 0.0 and y <= 0.0:
             continue
         if keypoint_confs is not None and idx < len(keypoint_confs):
-            if float(keypoint_confs[idx]) < kpt_conf_threshold:
+            if float(keypoint_confs[idx]) < kpt_conf_threshold and not show_kpt_details:
                 continue
         valid_pts[idx] = (int(round(x)), int(round(y)))
 
@@ -54,9 +64,30 @@ def draw_hand_annotations(
             cv2.line(frame, valid_pts[start_idx], valid_pts[end_idx], (0, 200, 255), 2, cv2.LINE_AA)
 
     for idx, pt in valid_pts.items():
-        color = (0, 255, 0) if idx in (0, 4, 8, 12, 16, 20) else (255, 160, 0)
+        if keypoint_confs is not None and idx < len(keypoint_confs):
+            kc = float(keypoint_confs[idx])
+            color = (0, 255, 100) if kc >= 0.7 else ((0, 210, 255) if kc >= 0.4 else (60, 60, 255))
+        else:
+            color = (0, 255, 0) if idx in (0, 4, 8, 12, 16, 20) else (255, 160, 0)
         radius = 5 if idx in (0, 4, 8, 12, 16, 20) else 4
         cv2.circle(frame, pt, radius, color, -1, cv2.LINE_AA)
+
+        if show_kpt_details and idx in FINGERTIP_LABELS:
+            tip_tag = FINGERTIP_LABELS[idx]
+            if keypoint_confs is not None and idx < len(keypoint_confs):
+                txt = f"{tip_tag}({pt[0]},{pt[1]}):{float(keypoint_confs[idx]):.2f}"
+            else:
+                txt = f"{tip_tag}({pt[0]},{pt[1]})"
+            cv2.putText(
+                frame,
+                txt,
+                (pt[0] + 6, max(14, pt[1] - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.36,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
 
     if box_xyxy is not None and len(box_xyxy) == 4:
         x1, y1, x2, y2 = (int(round(v)) for v in box_xyxy)

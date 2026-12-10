@@ -4,10 +4,12 @@ __pycache__/
 *$py.class
 .pytest_cache/
 *.pt
+*.task
 best.pt
 runs/
 datasets/
 hand-keypoints/
+calibration_data/
 *.zip
 .DS_Store
 Thumbs.db

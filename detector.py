@@ -35,6 +35,9 @@ class HandDetection:
     palm_center: tuple[float, float]
     palm_size: float
     bbox: Optional[tuple[float, float, float, float]] = None
+    keypoint_confs: Optional[np.ndarray] = None  # (21,) per-keypoint confidences if available
+    handedness: Optional[str] = None  # e.g., 'Left' or 'Right' when backend provides it
+    handedness_score: Optional[float] = None
 
 
 def compute_palm_center(keypoints: np.ndarray) -> tuple[float, float]:
@@ -122,7 +125,14 @@ class HandDetector:
 
     def _associate_tracks(
         self,
-        raw_hands: Sequence[tuple[np.ndarray, float, Optional[tuple[float, float, float, float]]]],
+        raw_hands: Sequence[
+            tuple[
+                np.ndarray,
+                float,
+                Optional[tuple[float, float, float, float]],
+                Optional[np.ndarray],
+            ]
+        ],
     ) -> list[HandDetection]:
         """Match detected hands to active tracks, apply EMA smoothing, and expire stale tracks."""
         if not raw_hands:
@@ -132,13 +142,15 @@ class HandDetector:
             return []
 
         candidates = []
-        for kpts, score, bbox in raw_hands:
+        for item in raw_hands:
+            kpts, score, bbox = item[0], item[1], item[2]
+            kpt_conf = item[3] if len(item) > 3 else None
             pts = np.asarray(kpts, dtype=np.float32)
             if pts.shape != (21, 2):
                 continue
             center = compute_palm_center(pts)
             size = compute_palm_size(pts)
-            candidates.append((pts, float(score), bbox, center, size))
+            candidates.append((pts, float(score), bbox, kpt_conf, center, size))
 
         if not candidates:
             for track in self._tracks.values():
@@ -152,7 +164,7 @@ class HandDetector:
         if unmatched_tracks:
             # Build all candidate-track distances and greedily assign closest valid pairs
             pairs = []
-            for c_idx, (_, _, _, c_center, c_size) in enumerate(candidates):
+            for c_idx, (_, _, _, _, c_center, c_size) in enumerate(candidates):
                 for t_id in unmatched_tracks:
                     track = self._tracks[t_id]
                     dist = float(
@@ -181,7 +193,7 @@ class HandDetector:
         candidate_to_track = dict(matched_pairs)
         detections: list[HandDetection] = []
 
-        for c_idx, (raw_pts, score, bbox, _, _) in enumerate(candidates):
+        for c_idx, (raw_pts, score, bbox, kpt_conf, _, _) in enumerate(candidates):
             if c_idx in candidate_to_track:
                 t_id = candidate_to_track[c_idx]
                 track = self._tracks[t_id]
@@ -212,6 +224,7 @@ class HandDetector:
                     palm_center=track.palm_center,
                     palm_size=track.palm_size,
                     bbox=bbox,
+                    keypoint_confs=kpt_conf.copy() if kpt_conf is not None else None,
                 )
             )
 
@@ -236,6 +249,11 @@ class HandDetector:
             return self._associate_tracks([])
 
         kpts_xy = res.keypoints.xy.cpu().numpy()
+        kpts_conf = (
+            res.keypoints.conf.cpu().numpy()
+            if getattr(res.keypoints, "conf", None) is not None
+            else None
+        )
         boxes_conf = (
             res.boxes.conf.cpu().numpy()
             if res.boxes is not None and res.boxes.conf is not None and len(res.boxes.conf) > 0
@@ -247,7 +265,14 @@ class HandDetector:
             else None
         )
 
-        raw_hands: list[tuple[np.ndarray, float, Optional[tuple[float, float, float, float]]]] = []
+        raw_hands: list[
+            tuple[
+                np.ndarray,
+                float,
+                Optional[tuple[float, float, float, float]],
+                Optional[np.ndarray],
+            ]
+        ] = []
         for idx in range(kpts_xy.shape[0]):
             pts = kpts_xy[idx]
             if pts.shape[0] < 21:
@@ -262,7 +287,12 @@ class HandDetector:
                 if boxes_xyxy is not None and idx < len(boxes_xyxy)
                 else None
             )
-            raw_hands.append((pts, conf_val, bbox_val))
+            kpt_conf_val = (
+                kpts_conf[idx][:21].astype(np.float32)
+                if kpts_conf is not None and idx < len(kpts_conf)
+                else None
+            )
+            raw_hands.append((pts, conf_val, bbox_val, kpt_conf_val))
 
         return self._associate_tracks(raw_hands)
 
@@ -282,3 +312,34 @@ class HandDetector:
 
         results = self.model.predict(frame, **predict_kwargs)
         return self.process_results(results)
+
+
+DETECTOR_BACKENDS: tuple[str, ...] = ("yolo", "mediapipe")
+
+
+def create_detector(
+    backend: str = "yolo",
+    model_path: Optional[str | Path] = None,
+    conf: float = 0.35,
+    ema_alpha: float = 0.58,
+    max_det: int = 2,
+    running_mode: str = "IMAGE",
+) -> Any:
+    """Instantiate either the YOLO ('yolo') or MediaPipe ('mediapipe') hand detector."""
+    key = backend.lower().strip()
+    if key == "yolo":
+        weights = Path("best.pt") if model_path is None else Path(model_path)
+        return HandDetector(model_path=weights, conf=conf, ema_alpha=ema_alpha, max_det=max_det)
+    if key == "mediapipe":
+        from mediapipe_detector import DEFAULT_TASK_PATH, MediaPipeHandDetector
+
+        task_path = DEFAULT_TASK_PATH if model_path is None else Path(model_path)
+        mp_conf = max(0.35, float(conf))
+        return MediaPipeHandDetector(
+            model_path=task_path,
+            conf=mp_conf,
+            ema_alpha=ema_alpha,
+            max_det=max_det,
+            running_mode=running_mode,
+        )
+    raise ValueError(f"Unknown detector backend '{backend}'. Choose from {DETECTOR_BACKENDS}.")

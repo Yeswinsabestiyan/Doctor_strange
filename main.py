@@ -12,7 +12,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from detector import HandDetection, HandDetector
+from detector import DETECTOR_BACKENDS, HandDetection, HandDetector, create_detector
 from effects import EffectsManager
 from gestures import (
     SENSITIVITY_LEVELS,
@@ -23,7 +23,13 @@ from gestures import (
     GestureType,
     HandGestureState,
 )
-from pose_classifier import SIX_SPELLS, SPELL_DISPLAY_NAMES, MysticSpell
+from pose_classifier import (
+    SIX_SPELLS,
+    SPELL_DISPLAY_NAMES,
+    CalibratedPoseModel,
+    MysticPoseClassifier,
+    MysticSpell,
+)
 from test_model import draw_hand_annotations
 
 
@@ -243,9 +249,22 @@ def process_frame(
                 keypoints_xy=det.keypoints,
                 box_conf=det.confidence,
                 box_xyxy=np.array(det.bbox) if det.bbox is not None else None,
+                keypoint_confs=det.keypoint_confs,
+                show_kpt_details=True,
             )
             pcx, pcy = int(round(det.palm_center[0])), int(round(det.palm_center[1]))
             cv2.circle(output, (pcx, pcy), 5, (255, 255, 255), -1, cv2.LINE_AA)
+            if det.handedness:
+                cv2.putText(
+                    output,
+                    f"{det.handedness}",
+                    (pcx + 8, pcy),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (255, 240, 160),
+                    1,
+                    cv2.LINE_AA,
+                )
 
     return output, detections, hand_states
 
@@ -625,7 +644,7 @@ def handle_keypress(
 
 
 def run_app(
-    model_path: str | Path = "best.pt",
+    model_path: Optional[str | Path] = None,
     camera_index: int = 0,
     conf: float = 0.35,
     debounce_frames: int = 4,
@@ -635,13 +654,35 @@ def run_app(
     show_effects: bool = True,
     show_splash: bool = True,
     show_test_panel: bool = False,
+    calibrated_model_path: Optional[str | Path] = None,
+    backend: str = "yolo",
 ) -> bool:
     """Launch webcam loop for Doctor Strange Hand Gesture Magic. Press 'q' to exit."""
+    backend_key = backend.lower().strip()
     try:
-        detector = HandDetector(model_path=model_path, conf=conf, ema_alpha=ema_alpha)
-    except FileNotFoundError as exc:
+        detector = create_detector(
+            backend=backend_key,
+            model_path=model_path,
+            conf=conf,
+            ema_alpha=ema_alpha,
+            running_mode="VIDEO" if backend_key == "mediapipe" else "IMAGE",
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}")
         return False
+
+    default_cal = (
+        "calibration_data/mediapipe_model.npz"
+        if backend_key == "mediapipe"
+        else "calibration_data/mystic_model.npz"
+    )
+    cal_model = None
+    cal_path = Path(default_cal if calibrated_model_path is None else calibrated_model_path)
+    if cal_path.is_file():
+        cal_model = CalibratedPoseModel.load(cal_path)
+        print(f"Loaded calibrated {backend_key} gesture model: {cal_path}")
+
+    print(f"Active detector backend: {backend_key.upper()}")
 
     sens_idx = SENSITIVITY_LEVELS.index(sensitivity) if sensitivity in SENSITIVITY_LEVELS else 1
     ui = AppUIState(
@@ -654,6 +695,7 @@ def run_app(
     recognizer = GestureRecognizer(
         debounce_frames=debounce_frames,
         circle_config=CircleConfig.from_sensitivity(ui.sensitivity_name),
+        pose_classifier=MysticPoseClassifier(calibrated_model=cal_model),
     )
     effects = EffectsManager()
     calibrator = HandCalibrator()
@@ -733,6 +775,8 @@ def run_app(
     finally:
         cap.release()
         cv2.destroyAllWindows()
+        if hasattr(detector, "close"):
+            detector.close()
         print("Camera released and windows closed.")
 
     return True
@@ -740,7 +784,13 @@ def run_app(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Doctor Strange YOLO Hand Gesture Magic")
-    parser.add_argument("--model", default="best.pt", help="Path to trained YOLO pose model (default: best.pt)")
+    parser.add_argument(
+        "--backend",
+        default="yolo",
+        choices=DETECTOR_BACKENDS,
+        help="Hand landmark detector backend (default: yolo)",
+    )
+    parser.add_argument("--model", default=None, help="Path to detector weights/task model")
     parser.add_argument("--camera", type=int, default=0, help="Webcam index (default: 0)")
     parser.add_argument("--conf", type=float, default=0.35, help="Detection confidence threshold")
     parser.add_argument("--debounce", type=int, default=4, help="Gesture debounce frames (3-5)")
@@ -755,8 +805,19 @@ def main() -> None:
     parser.add_argument("--no-effects", action="store_true", help="Start with visual effects disabled")
     parser.add_argument("--no-splash", action="store_true", help="Skip startup title screen")
     parser.add_argument("--test-mode", action="store_true", help="Show live confidence scores for all 6 gestures")
+    parser.add_argument(
+        "--diagnostic",
+        action="store_true",
+        help="Start with full 21-keypoint + keypoint-confidence + 6-spell diagnostic view",
+    )
+    parser.add_argument(
+        "--calibrated-model",
+        default=None,
+        help="Optional calibrated pose model (.npz) path",
+    )
     args = parser.parse_args()
 
+    diag = bool(args.diagnostic)
     ok = run_app(
         model_path=args.model,
         camera_index=args.camera,
@@ -764,10 +825,12 @@ def main() -> None:
         debounce_frames=args.debounce,
         ema_alpha=args.ema,
         sensitivity=args.sensitivity,
-        show_debug=args.debug,
+        show_debug=args.debug or diag,
         show_effects=not args.no_effects,
-        show_splash=not args.no_splash,
-        show_test_panel=args.test_mode,
+        show_splash=not (args.no_splash or diag),
+        show_test_panel=args.test_mode or diag,
+        calibrated_model_path=args.calibrated_model,
+        backend=args.backend,
     )
     raise SystemExit(0 if ok else 1)
 
