@@ -8,12 +8,16 @@ import unittest
 import numpy as np
 
 from effects import (
+    AstralProjectionEffect,
     EffectsManager,
     EnergyString,
     FadeController,
     MandalaShield,
+    MirrorDimensionEffect,
+    MysticalChannelingEffect,
     MysticPortal,
     ParticleManager,
+    WardBarrier,
     apply_additive_glow,
 )
 from gestures import GestureEvent, GestureEventType, GestureType, HandGestureState
@@ -61,7 +65,11 @@ class TestEffects(unittest.TestCase):
 
         portal = MysticPortal()
         portal.activate((320.0, 240.0), palm_size=80.0)
+        self.assertEqual(portal.open_progress, 0.0)
+        self.assertEqual(portal.ripple_progress, 0.0)
         portal.update(0.2)
+        self.assertGreater(portal.open_progress, 0.0)
+        self.assertGreater(portal.ripple_progress, 0.0)
         portal_layer = np.zeros_like(frame)
         portal.render(portal_layer)
         self.assertGreater(int(portal_layer.sum()), 0)
@@ -79,6 +87,27 @@ class TestEffects(unittest.TestCase):
         glowed = apply_additive_glow(frame, shield_layer)
         # Gaussian blur spreads glow to pixels outside sharp strokes
         self.assertGreater(int((glowed > 0).sum()), int((shield_layer > 0).sum()))
+
+        for fx_obj in (WardBarrier(), AstralProjectionEffect()):
+            fx_obj.activate((320.0, 240.0), 80.0)
+            fx_obj.update(0.2)
+            l_buf = np.zeros_like(frame)
+            fx_obj.render(l_buf)
+            self.assertGreater(int(l_buf.sum()), 0)
+
+        ch = MysticalChannelingEffect()
+        ch.activate((280.0, 260.0), (360.0, 190.0), 80.0)
+        ch.update(0.2)
+        ch_buf = np.zeros_like(frame)
+        ch.render(ch_buf)
+        self.assertGreater(int(ch_buf.sum()), 0)
+
+        md = MirrorDimensionEffect()
+        md.activate((250.0, 240.0), (390.0, 240.0), 85.0)
+        md.update(0.2)
+        md_buf = np.zeros_like(frame)
+        md.render(md_buf)
+        self.assertGreater(int(md_buf.sum()), 0)
 
     def test_effects_manager_integration_and_640x480_fps(self) -> None:
         mgr = EffectsManager()
@@ -174,6 +203,58 @@ class TestEffects(unittest.TestCase):
             mgr.update(0.05, [], [])
         self.assertEqual(len(mgr._hand_effects), 0)
         self.assertEqual(len(mgr.particles.particles), 0)
+
+    def test_pinch_start_captures_actual_pinch_point_as_fixed_anchor(self) -> None:
+        mgr = EffectsManager()
+        start_pinch = (210.0, 185.0)
+        palm = (250.0, 260.0)
+
+        st_start = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.PINCH,
+            confirmed_gesture=GestureType.PINCH,
+            palm_center=palm,
+            palm_size=85.0,
+            pinch_point=start_pinch,
+            index_tip=start_pinch,
+        )
+        ev_start = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.PINCH_START,
+            gesture=GestureType.PINCH,
+            palm_center=palm,
+            palm_size=85.0,
+            pinch_point=start_pinch,
+            index_tip=start_pinch,
+        )
+        mgr.update(0.03, [st_start], [ev_start])
+        self.assertEqual(mgr._hand_effects[0].pinch_anchor, start_pinch)
+        self.assertEqual(mgr._hand_effects[0].energy_string.start, start_pinch)
+
+        # Pull hand to new pinch position; anchor must remain fixed at start_pinch
+        pulled_pinch = (390.0, 210.0)
+        st_hold = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.PINCH,
+            confirmed_gesture=GestureType.PINCH,
+            palm_center=(420.0, 280.0),
+            palm_size=85.0,
+            pinch_point=pulled_pinch,
+            index_tip=pulled_pinch,
+        )
+        ev_hold = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.PINCH_HOLD,
+            gesture=GestureType.PINCH,
+            palm_center=(420.0, 280.0),
+            palm_size=85.0,
+            pinch_point=pulled_pinch,
+            index_tip=pulled_pinch,
+        )
+        mgr.update(0.03, [st_hold], [ev_hold])
+        self.assertEqual(mgr._hand_effects[0].pinch_anchor, start_pinch)
+        self.assertEqual(mgr._hand_effects[0].energy_string.start, start_pinch)
+        self.assertEqual(mgr._hand_effects[0].energy_string.end, pulled_pinch)
 
 
 if __name__ == "__main__":

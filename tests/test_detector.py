@@ -74,9 +74,11 @@ class _FakeModel:
     def __init__(self) -> None:
         self.next_results = []
         self.predict_calls = 0
+        self.last_kwargs = {}
 
     def predict(self, frame: np.ndarray, **kwargs):
         self.predict_calls += 1
+        self.last_kwargs = dict(kwargs)
         return self.next_results
 
 
@@ -149,6 +151,14 @@ class TestDetector(unittest.TestCase):
         # Empty/None frame handled safely
         self.assertEqual(detector.detect(None), [])
         self.assertEqual(detector.detect(np.array([], dtype=np.uint8)), [])
+
+    def test_explicit_imgsz_416_passed_to_predict(self) -> None:
+        fake_model = _FakeModel()
+        detector = HandDetector(_model=fake_model)
+        self.assertEqual(detector.imgsz, 416)
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        detector.detect(frame)
+        self.assertEqual(fake_model.last_kwargs.get("imgsz"), 416)
 
 
 if __name__ == "__main__":

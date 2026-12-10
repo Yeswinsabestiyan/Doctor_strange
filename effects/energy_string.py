@@ -1,8 +1,9 @@
-"""Doctor Strange Eldritch energy string with animated sine wobble."""
+"""Doctor Strange Eldritch energy string with multi-layer glow, crackle, and sparks."""
 
 from __future__ import annotations
 
 import math
+import random
 
 import cv2
 import numpy as np
@@ -21,6 +22,7 @@ class EnergyString:
         self.end: tuple[float, float] = (400.0, 240.0)
         self.phase: float = 0.0
         self.amplitude: float = 14.0
+        self._rng = random.Random(1337)
 
     def activate(
         self,
@@ -30,7 +32,7 @@ class EnergyString:
     ) -> None:
         self.start = start
         self.end = end
-        self.amplitude = max(6.0, min(28.0, float(palm_size) * 0.20))
+        self.amplitude = max(6.0, min(28.0, float(palm_size) * 0.22))
         self.fade.activate()
 
     def deactivate(self) -> None:
@@ -49,30 +51,31 @@ class EnergyString:
         if end is not None:
             self.end = end
         if palm_size is not None:
-            self.amplitude = max(6.0, min(28.0, float(palm_size) * 0.20))
+            self.amplitude = max(6.0, min(28.0, float(palm_size) * 0.22))
 
         alpha = self.fade.update(dt)
-        self.phase = (self.phase + dt * 10.0) % math.tau
+        self.phase = (self.phase + dt * 11.0) % math.tau
 
-        if self.fade.active and alpha > 0.25 and particles is not None:
-            mx = 0.5 * (self.start[0] + self.end[0])
-            my = 0.5 * (self.start[1] + self.end[1])
-            particles.spawn(
-                x=mx,
-                y=my,
-                vx=math.cos(self.phase * 2.0) * 55.0,
-                vy=math.sin(self.phase * 2.0) * 55.0,
-                life=0.32,
-                size=2.0,
-                color=(40, 180, 255),
-            )
+        if self.fade.active and alpha > 0.20 and particles is not None:
+            for _ in range(3):
+                t = self._rng.uniform(0.1, 0.95)
+                px = self.start[0] + (self.end[0] - self.start[0]) * t
+                py = self.start[1] + (self.end[1] - self.start[1]) * t
+                particles.spawn(
+                    x=px + self._rng.uniform(-6.0, 6.0),
+                    y=py + self._rng.uniform(-6.0, 6.0),
+                    vx=self._rng.uniform(-65.0, 65.0),
+                    vy=self._rng.uniform(-65.0, 65.0),
+                    life=self._rng.uniform(0.22, 0.42),
+                    size=self._rng.uniform(1.6, 2.8),
+                    color=(45, 190, 255),
+                )
 
     @property
     def is_visible(self) -> bool:
         return self.fade.is_visible
 
-    def compute_wave_points(self) -> np.ndarray:
-        """Compute polyline points along the segment with tapered sine wobble."""
+    def _wave_points(self, phase_offset: float, amp_scale: float) -> np.ndarray:
         x0, y0 = self.start
         x1, y1 = self.end
         dx = x1 - x0
@@ -85,14 +88,18 @@ class EnergyString:
         t = np.linspace(0.0, 1.0, self.segments, dtype=np.float32)
         envelope = np.sin(np.pi * t)
         wobble = (
-            np.sin(t * (3.0 * math.tau) - self.phase) * 0.7
-            + np.sin(t * (5.0 * math.tau) + self.phase * 1.7) * 0.3
+            np.sin(t * (3.0 * math.tau) - self.phase + phase_offset) * 0.7
+            + np.sin(t * (5.0 * math.tau) + self.phase * 1.7 + phase_offset) * 0.3
         )
-        offset = self.amplitude * self.fade.alpha * envelope * wobble
+        offset = self.amplitude * amp_scale * self.fade.alpha * envelope * wobble
 
         px = x0 + dx * t + nx * offset
         py = y0 + dy * t + ny * offset
         return np.stack([np.round(px), np.round(py)], axis=1).astype(np.int32)
+
+    def compute_wave_points(self) -> np.ndarray:
+        """Compute primary polyline points along the segment with tapered sine wobble."""
+        return self._wave_points(phase_offset=0.0, amp_scale=1.0)
 
     def render(self, layer: np.ndarray) -> None:
         alpha = self.fade.alpha
@@ -103,13 +110,20 @@ class EnergyString:
         if len(pts) < 2:
             return
 
-        outer_col = scale_bgr((25, 130, 255), alpha)
-        inner_col = scale_bgr((170, 240, 255), alpha)
+        crackle_pts = self._wave_points(phase_offset=1.8, amp_scale=0.65)
 
-        cv2.polylines(layer, [pts], False, outer_col, 4, cv2.LINE_AA)
-        cv2.polylines(layer, [pts], False, inner_col, 2, cv2.LINE_AA)
+        aura_col = scale_bgr((20, 120, 255), alpha)
+        mid_col = scale_bgr((65, 200, 255), alpha)
+        core_col = scale_bgr((210, 250, 255), alpha)
+
+        cv2.polylines(layer, [pts], False, aura_col, 6, cv2.LINE_AA)
+        cv2.polylines(layer, [crackle_pts], False, mid_col, 2, cv2.LINE_AA)
+        cv2.polylines(layer, [pts], False, mid_col, 3, cv2.LINE_AA)
+        cv2.polylines(layer, [pts], False, core_col, 1, cv2.LINE_AA)
 
         sx, sy = int(round(self.start[0])), int(round(self.start[1]))
         ex, ey = int(round(self.end[0])), int(round(self.end[1]))
-        cv2.circle(layer, (sx, sy), 5, inner_col, -1, cv2.LINE_AA)
-        cv2.circle(layer, (ex, ey), 5, inner_col, -1, cv2.LINE_AA)
+        cv2.circle(layer, (sx, sy), 7, aura_col, -1, cv2.LINE_AA)
+        cv2.circle(layer, (sx, sy), 4, core_col, -1, cv2.LINE_AA)
+        cv2.circle(layer, (ex, ey), 7, aura_col, -1, cv2.LINE_AA)
+        cv2.circle(layer, (ex, ey), 4, core_col, -1, cv2.LINE_AA)

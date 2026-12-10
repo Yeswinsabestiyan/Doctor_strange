@@ -86,6 +86,7 @@ class HandDetector:
         ema_alpha: float = 0.45,
         max_det: int = 2,
         max_missed_frames: int = 5,
+        imgsz: int = 416,
         device: Optional[str | int] = None,
         _model: Any = None,
     ) -> None:
@@ -96,6 +97,7 @@ class HandDetector:
         self.ema_alpha = ema_alpha
         self.max_det = max_det
         self.max_missed_frames = max_missed_frames
+        self.imgsz = imgsz
         self.device = device
         self.model_path = Path(model_path)
 
@@ -272,6 +274,7 @@ class HandDetector:
         predict_kwargs: dict[str, Any] = {
             "conf": self.conf,
             "max_det": self.max_det,
+            "imgsz": self.imgsz,
             "verbose": False,
         }
         if self.device is not None:

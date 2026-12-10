@@ -12,27 +12,52 @@ from effects.energy_string import EnergyString
 from effects.particles import ParticleManager
 from effects.portal import MysticPortal
 from effects.shield import MandalaShield
+from effects.spells import (
+    AstralProjectionEffect,
+    MirrorDimensionEffect,
+    MysticalChannelingEffect,
+    WardBarrier,
+)
 from gestures import GestureEvent, GestureEventType, GestureType, HandGestureState
+from pose_classifier import MysticSpell
 
 
 @dataclass
 class _HandEffects:
     shield: MandalaShield = field(default_factory=MandalaShield)
+    ward: WardBarrier = field(default_factory=WardBarrier)
+    astral: AstralProjectionEffect = field(default_factory=AstralProjectionEffect)
+    channel: MysticalChannelingEffect = field(default_factory=MysticalChannelingEffect)
     portal: MysticPortal = field(default_factory=MysticPortal)
     energy_string: EnergyString = field(default_factory=EnergyString)
     pinch_anchor: tuple[float, float] | None = None
 
 
 class EffectsManager:
-    """Manages per-hand Doctor Strange effects, particles, and glow blending."""
+    """Manages per-hand and two-hand Doctor Strange effects with conflict resolution."""
 
     def __init__(self, blur_ksize: tuple[int, int] = (15, 15)) -> None:
         self.blur_ksize = blur_ksize
         self.particles = ParticleManager()
         self._hand_effects: dict[int, _HandEffects] = {}
+        self.mirror_dimension = MirrorDimensionEffect()
 
     def _get_effects(self, hand_id: int) -> _HandEffects:
         return self._hand_effects.setdefault(hand_id, _HandEffects())
+
+    def has_active_portal(self) -> bool:
+        """Return True if any hand currently has an active portal."""
+        return any(fx.portal.fade.active for fx in self._hand_effects.values())
+
+    def _deactivate_all_hand_spells(self, fx: _HandEffects, include_portal: bool = False) -> None:
+        fx.shield.deactivate()
+        fx.ward.deactivate()
+        fx.astral.deactivate()
+        fx.channel.deactivate()
+        fx.energy_string.deactivate()
+        if include_portal:
+            fx.portal.deactivate()
+            fx.pinch_anchor = None
 
     def update(
         self,
@@ -40,18 +65,20 @@ class EffectsManager:
         hand_states: Iterable[HandGestureState],
         events: Iterable[GestureEvent],
     ) -> None:
-        """Apply gesture events, update active/fading effects, and step particles."""
-        state_by_id = {st.hand_id: st for st in hand_states}
+        """Apply gesture events, sync active spell effects, prevent conflicts, and step particles."""
+        state_list = list(hand_states)
+        state_by_id = {st.hand_id: st for st in state_list}
+        for st in state_list:
+            self._get_effects(st.hand_id)
 
         for ev in events:
             fx = self._get_effects(ev.hand_id)
             if ev.event_type == GestureEventType.PALM_OPEN:
+                self._deactivate_all_hand_spells(fx)
                 fx.shield.activate(ev.palm_center, ev.palm_size)
             elif ev.event_type == GestureEventType.FIST:
-                fx.shield.deactivate()
-                fx.portal.deactivate()
-                fx.energy_string.deactivate()
-                fx.pinch_anchor = None
+                self._deactivate_all_hand_spells(fx, include_portal=True)
+                self.mirror_dimension.deactivate()
                 self.particles.spawn_burst(ev.palm_center, count=18)
             elif ev.event_type == GestureEventType.CIRCLE_COMPLETE:
                 portal_center = ev.circle_center if ev.circle_center is not None else ev.index_tip
@@ -63,37 +90,117 @@ class EffectsManager:
                     tangential_speed=220.0,
                 )
             elif ev.event_type == GestureEventType.PINCH_START:
-                fx.pinch_anchor = ev.palm_center
+                fx.pinch_anchor = ev.pinch_point
                 fx.energy_string.activate(fx.pinch_anchor, ev.pinch_point, ev.palm_size)
             elif ev.event_type == GestureEventType.PINCH_HOLD:
-                anchor = fx.pinch_anchor if fx.pinch_anchor is not None else ev.palm_center
-                fx.energy_string.activate(anchor, ev.pinch_point, ev.palm_size)
+                if fx.pinch_anchor is None:
+                    fx.pinch_anchor = ev.pinch_point
+                fx.energy_string.activate(fx.pinch_anchor, ev.pinch_point, ev.palm_size)
             elif ev.event_type == GestureEventType.PINCH_END:
                 fx.energy_string.deactivate()
                 fx.pinch_anchor = None
+            elif ev.event_type == GestureEventType.SPELL_START:
+                if ev.spell == MysticSpell.WARD_SEAL:
+                    self._deactivate_all_hand_spells(fx)
+                    self.mirror_dimension.deactivate()
+                    fx.ward.activate(ev.palm_center, ev.palm_size)
+                elif ev.spell == MysticSpell.ELDRITCH_SHIELD:
+                    self._deactivate_all_hand_spells(fx)
+                    self.mirror_dimension.deactivate()
+                    fx.shield.activate(ev.palm_center, ev.palm_size)
+                elif ev.spell == MysticSpell.ASTRAL_PROJECTION:
+                    self._deactivate_all_hand_spells(fx)
+                    self.mirror_dimension.deactivate()
+                    fx.astral.activate(ev.palm_center, ev.palm_size)
+                elif ev.spell == MysticSpell.MYSTICAL_CHANNELING:
+                    self._deactivate_all_hand_spells(fx)
+                    self.mirror_dimension.deactivate()
+                    fx.channel.activate(ev.palm_center, ev.index_tip, ev.palm_size)
+                elif ev.spell == MysticSpell.MIRROR_DIMENSION and len(state_list) >= 2:
+                    for hfx in self._hand_effects.values():
+                        self._deactivate_all_hand_spells(hfx)
+                    s0, s1 = state_list[0], state_list[1]
+                    self.mirror_dimension.activate(
+                        s0.palm_center,
+                        s1.palm_center,
+                        0.5 * (s0.palm_size + s1.palm_size),
+                    )
+            elif ev.event_type == GestureEventType.SPELL_END:
+                if ev.spell == MysticSpell.MIRROR_DIMENSION:
+                    self.mirror_dimension.deactivate()
+                elif ev.spell == MysticSpell.WARD_SEAL:
+                    fx.ward.deactivate()
+                elif ev.spell == MysticSpell.ELDRITCH_SHIELD:
+                    fx.shield.deactivate()
+                elif ev.spell == MysticSpell.ASTRAL_PROJECTION:
+                    fx.astral.deactivate()
+                elif ev.spell == MysticSpell.MYSTICAL_CHANNELING:
+                    fx.channel.deactivate()
 
-        # Keep continuous effect positions synced with tracked hands; fade out if gesture left
+        # Check frame-level two-hand Mirror Dimension active state
+        mirror_active = any(st.spell == MysticSpell.MIRROR_DIMENSION for st in state_list) and len(state_list) >= 2
+        if mirror_active:
+            s0, s1 = state_list[0], state_list[1]
+            self.mirror_dimension.activate(
+                s0.palm_center,
+                s1.palm_center,
+                0.5 * (s0.palm_size + s1.palm_size),
+            )
+            self.mirror_dimension.update(
+                dt,
+                center_a=s0.palm_center,
+                center_b=s1.palm_center,
+                palm_size=0.5 * (s0.palm_size + s1.palm_size),
+                particles=self.particles,
+            )
+        else:
+            self.mirror_dimension.deactivate()
+            self.mirror_dimension.update(dt, particles=self.particles)
+
         pinched_hands = [
-            st for st in state_by_id.values() if st.confirmed_gesture == GestureType.PINCH
+            st for st in state_list if st.confirmed_gesture == GestureType.PINCH
         ]
 
         to_remove: list[int] = []
         for hand_id, fx in self._hand_effects.items():
             st = state_by_id.get(hand_id)
             if st is None:
-                fx.shield.deactivate()
-                fx.portal.deactivate()
-                fx.energy_string.deactivate()
+                self._deactivate_all_hand_spells(fx, include_portal=True)
                 fx.shield.update(dt, particles=self.particles)
+                fx.ward.update(dt, particles=self.particles)
+                fx.astral.update(dt, particles=self.particles)
+                fx.channel.update(dt, particles=self.particles)
                 fx.portal.update(dt, particles=self.particles)
                 fx.energy_string.update(dt, particles=self.particles)
             else:
-                if st.confirmed_gesture != GestureType.OPEN_PALM:
-                    fx.shield.deactivate()
-                if st.confirmed_gesture != GestureType.PINCH:
-                    fx.energy_string.deactivate()
+                spell = st.spell
+                if mirror_active:
+                    self._deactivate_all_hand_spells(fx)
+                else:
+                    if spell == MysticSpell.ELDRITCH_SHIELD or st.confirmed_gesture == GestureType.OPEN_PALM:
+                        fx.shield.activate(st.palm_center, st.palm_size)
+                    else:
+                        fx.shield.deactivate()
 
-                if st.confirmed_gesture == GestureType.POINT:
+                    if spell == MysticSpell.WARD_SEAL:
+                        fx.ward.activate(st.palm_center, st.palm_size)
+                    else:
+                        fx.ward.deactivate()
+
+                    if spell == MysticSpell.ASTRAL_PROJECTION:
+                        fx.astral.activate(st.palm_center, st.palm_size)
+                    else:
+                        fx.astral.deactivate()
+
+                    if spell == MysticSpell.MYSTICAL_CHANNELING:
+                        fx.channel.activate(st.palm_center, st.index_tip, st.palm_size)
+                    else:
+                        fx.channel.deactivate()
+
+                    if st.confirmed_gesture != GestureType.PINCH:
+                        fx.energy_string.deactivate()
+
+                if st.confirmed_gesture == GestureType.POINT or spell == MysticSpell.SLING_RING:
                     self.particles.spawn(
                         x=st.index_tip[0],
                         y=st.index_tip[1],
@@ -104,19 +211,13 @@ class EffectsManager:
                         color=(35, 160, 255),
                     )
 
-                fx.shield.update(
-                    dt,
-                    center=st.palm_center,
-                    palm_size=st.palm_size,
-                    particles=self.particles,
-                )
-                fx.portal.update(
-                    dt,
-                    particles=self.particles,
-                )
+                fx.shield.update(dt, center=st.palm_center, palm_size=st.palm_size, particles=self.particles)
+                fx.ward.update(dt, center=st.palm_center, palm_size=st.palm_size, particles=self.particles)
+                fx.astral.update(dt, center=st.palm_center, palm_size=st.palm_size, particles=self.particles)
+                fx.channel.update(dt, center=st.palm_center, tip=st.index_tip, palm_size=st.palm_size, particles=self.particles)
+                fx.portal.update(dt, particles=self.particles)
 
-                # If two hands are pinching simultaneously, connect them; otherwise anchor-to-pinch
-                if len(pinched_hands) >= 2 and st.confirmed_gesture == GestureType.PINCH:
+                if not mirror_active and len(pinched_hands) >= 2 and st.confirmed_gesture == GestureType.PINCH:
                     other = next((h for h in pinched_hands if h.hand_id != hand_id), None)
                     start_pt = st.pinch_point
                     end_pt = other.pinch_point if other is not None else st.palm_center
@@ -135,6 +236,9 @@ class EffectsManager:
             if (
                 st is None
                 and not fx.shield.is_visible
+                and not fx.ward.is_visible
+                and not fx.astral.is_visible
+                and not fx.channel.is_visible
                 and not fx.portal.is_visible
                 and not fx.energy_string.is_visible
             ):
@@ -148,16 +252,25 @@ class EffectsManager:
     def render(self, frame: np.ndarray) -> np.ndarray:
         """Render all active effects + particles with Gaussian blur additive glow."""
         has_particles = len(self.particles.particles) > 0
-        has_fx = any(
-            fx.shield.is_visible or fx.portal.is_visible or fx.energy_string.is_visible
+        has_fx = self.mirror_dimension.is_visible or any(
+            fx.shield.is_visible
+            or fx.ward.is_visible
+            or fx.astral.is_visible
+            or fx.channel.is_visible
+            or fx.portal.is_visible
+            or fx.energy_string.is_visible
             for fx in self._hand_effects.values()
         )
         if not has_particles and not has_fx:
             return frame
 
         layer = np.zeros_like(frame)
+        self.mirror_dimension.render(layer)
         for fx in self._hand_effects.values():
             fx.shield.render(layer)
+            fx.ward.render(layer)
+            fx.astral.render(layer)
+            fx.channel.render(layer)
             fx.portal.render(layer)
             fx.energy_string.render(layer)
         self.particles.render(layer)

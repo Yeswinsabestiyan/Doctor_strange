@@ -181,19 +181,26 @@ class TestGestures(unittest.TestCase):
             self.assertGreaterEqual(match.circularity, 0.72)
 
     def test_circle_detector_handles_leading_straight_approach_and_no_retrigger(self) -> None:
-        cfg = CircleConfig(cooldown_frames=10)
+        cfg = CircleConfig(cooldown_sec=0.60)
         detector = CircleDetector(config=cfg)
 
         # Straight approach before starting the circle
+        t = 0.0
         for i in range(8):
-            self.assertIsNone(detector.update((100.0 + i * 15.0, 240.0), palm_size=80.0))
+            t += 0.05
+            self.assertIsNone(detector.update((100.0 + i * 15.0, 240.0), palm_size=80.0, timestamp=t))
 
         # Draw a full circle + extra half-circle tail; should trigger only ONCE
         cx, cy, r = 320.0, 240.0, 80.0
         matches = []
         for i in range(32):
+            t += 0.015
             theta = (i / 22.0) * (2.0 * math.pi)
-            m = detector.update((cx + r * math.cos(theta), cy + r * math.sin(theta)), palm_size=80.0)
+            m = detector.update(
+                (cx + r * math.cos(theta), cy + r * math.sin(theta)),
+                palm_size=80.0,
+                timestamp=t,
+            )
             if m is not None:
                 matches.append(m)
         self.assertEqual(len(matches), 1)
@@ -214,14 +221,15 @@ class TestGestures(unittest.TestCase):
             self.assertIsNone(m)
 
     def test_circle_detector_rejects_random_movement(self) -> None:
-        detector = CircleDetector()
-        rng = random.Random(42)
-        x, y = 320.0, 240.0
-        for _ in range(40):
-            x += rng.uniform(-35.0, 35.0)
-            y += rng.uniform(-35.0, 35.0)
-            m = detector.update((x, y), palm_size=80.0)
-            self.assertIsNone(m)
+        for seed in range(25):
+            detector = CircleDetector()
+            rng = random.Random(seed)
+            x, y = 320.0, 240.0
+            for _ in range(40):
+                x += rng.uniform(-35.0, 35.0)
+                y += rng.uniform(-35.0, 35.0)
+                m = detector.update((x, y), palm_size=80.0)
+                self.assertIsNone(m, f"Random walk seed={seed} triggered false circle")
 
     def test_circle_recognizer_integration_and_configurable_thresholds(self) -> None:
         strict_cfg = CircleConfig(min_radius_norm=1.2, circularity_threshold=0.85)
@@ -250,6 +258,152 @@ class TestGestures(unittest.TestCase):
         self.assertEqual(len(circle_events), 1)
         self.assertIsNotNone(circle_events[0].circle_center)
         self.assertIsNotNone(circle_events[0].circle_radius)
+
+    def test_realistic_low_fps_elliptical_circle_and_gap_tolerance(self) -> None:
+        # Simulate ~14 FPS webcam (11 frames) with a 1.35:1 elliptical human hand circle
+        # AND a 2-frame detection/POINT gap mid-circle.
+        rec = GestureRecognizer(debounce_frames=3, missing_reset_frames=5)
+        cx, cy = 320.0, 240.0
+        rx, ry = 105.0, 78.0
+        circle_events = []
+        mid_progress = []
+
+        for i in range(13):
+            if i in (5, 6):
+                # 2-frame lost detection gap mid-circle should NOT wipe trajectory
+                states, evs = rec.update([])
+                continue
+            theta = (i / 12.0) * (2.0 * math.pi)
+            hx = cx + rx * math.cos(theta)
+            hy = cy + ry * math.sin(theta)
+            pose = make_pose("POINT", scale=85.0, offset=(hx, hy))
+            states, evs = rec.update([wrap_detection(pose)])
+            if states:
+                mid_progress.append(states[0].circle_progress)
+            circle_events.extend(e for e in evs if e.event_type == GestureEventType.CIRCLE_COMPLETE)
+
+        self.assertEqual(len(circle_events), 1)
+        self.assertTrue(any(0.15 < p < 1.0 for p in mid_progress))
+
+    def test_foreshortened_point_and_reset_reason_on_switch(self) -> None:
+        pose = make_pose("POINT", scale=90.0, offset=(320.0, 280.0))
+        # Foreshorten index finger toward camera (shorter 2D projection)
+        pose[6] = [312.0, 182.0]
+        pose[7] = [310.0, 174.0]
+        pose[8] = [308.0, 165.0]
+        g, _ = classify_gesture(pose)
+        self.assertEqual(g, GestureType.POINT)
+
+        # Switching to OPEN_PALM mid-circle sets a clear reset reason
+        rec = GestureRecognizer(debounce_frames=3)
+        for i in range(6):
+            theta = (i / 12.0) * math.pi
+            p = make_pose("POINT", scale=85.0, offset=(320.0 + 90 * math.cos(theta), 240.0 + 90 * math.sin(theta)))
+            rec.update([wrap_detection(p)])
+
+        reset_reasons = []
+        for _ in range(3):
+            states, _ = rec.update([wrap_detection(make_pose("OPEN_PALM", scale=85.0))])
+            if states and states[0].circle_reset_reason:
+                reset_reasons.append(states[0].circle_reset_reason)
+        self.assertTrue(any("OPEN_PALM" in r for r in reset_reasons))
+
+    def test_sensitivity_presets(self) -> None:
+        strict = CircleConfig.from_sensitivity("strict")
+        balanced = CircleConfig.from_sensitivity("balanced")
+        forgiving = CircleConfig.from_sensitivity("forgiving")
+        self.assertGreater(strict.circularity_threshold, balanced.circularity_threshold)
+        self.assertGreater(balanced.circularity_threshold, forgiving.circularity_threshold)
+        self.assertGreater(strict.completion_angle_rad, forgiving.completion_angle_rad)
+
+    def test_time_based_circle_across_fps_and_drawing_speeds(self) -> None:
+        # 10 FPS (1.0s), 17 FPS (1.2s), 60 FPS (1.0s), and slow 2.1s circle all succeed
+        for fps, duration_sec in ((10, 1.0), (17, 1.2), (60, 1.0), (15, 2.1)):
+            detector = CircleDetector()
+            total_frames = int(round(fps * duration_sec))
+            dt = duration_sec / total_frames
+            matches = []
+            for i in range(total_frames):
+                t = 100.0 + i * dt
+                theta = (i / max(total_frames - 1, 1)) * (2.0 * math.pi)
+                pt = (320.0 + 95.0 * math.cos(theta), 240.0 + 80.0 * math.sin(theta))
+                m = detector.update(pt, palm_size=80.0, is_pointing=True, timestamp=t)
+                if m is not None:
+                    matches.append(m)
+            self.assertEqual(
+                len(matches),
+                1,
+                f"Expected circle at fps={fps}, duration={duration_sec}s",
+            )
+
+    def test_time_based_trajectory_expiry(self) -> None:
+        cfg = CircleConfig(trajectory_window_sec=2.5)
+        detector = CircleDetector(config=cfg)
+        # First half of circle drawn at t=0.0..0.5
+        for i in range(6):
+            theta = (i / 10.0) * math.pi
+            detector.update(
+                (320.0 + 90.0 * math.cos(theta), 240.0 + 90.0 * math.sin(theta)),
+                palm_size=80.0,
+                is_pointing=True,
+                timestamp=i * 0.1,
+            )
+        self.assertEqual(len(detector.trajectory), 6)
+        # Long pause > 2.5s expires old samples
+        detector.update((410.0, 240.0), palm_size=80.0, is_pointing=True, timestamp=4.0)
+        self.assertEqual(len(detector.trajectory), 1)
+
+    def test_gesture_grace_period_and_flicker_tolerance(self) -> None:
+        rec = GestureRecognizer(debounce_frames=4, missing_reset_frames=6)
+        cx, cy, rx, ry = 320.0, 240.0, 100.0, 82.0
+        circle_events = []
+        t = 10.0
+
+        for i in range(18):
+            t += 0.06  # ~16.7 FPS
+            theta = (i / 17.0) * (2.0 * math.pi)
+            pose = make_pose("POINT", scale=85.0, offset=(cx + rx * math.cos(theta), cy + ry * math.sin(theta)))
+
+            # Simulate brief gesture flicker: NONE at i=6..7 and PINCH at i=10..11
+            if i in (6, 7):
+                pose = make_pose("OPEN_PALM", scale=85.0, offset=(cx + rx * math.cos(theta), cy + ry * math.sin(theta)))
+                # Break one finger so it classifies as NONE rather than OPEN_PALM
+                pose[12] = pose[10]
+            elif i in (10, 11):
+                pose = make_pose("PINCH", scale=85.0, offset=(cx + rx * math.cos(theta), cy + ry * math.sin(theta)))
+
+            states, evs = rec.update([wrap_detection(pose)], timestamp=t)
+            circle_events.extend(e for e in evs if e.event_type == GestureEventType.CIRCLE_COMPLETE)
+
+        self.assertEqual(len(circle_events), 1)
+
+        # Exceeding grace period (>0.35s) clears the trail cleanly
+        rec.reset()
+        t = 20.0
+        for i in range(5):
+            t += 0.06
+            theta = (i / 14.0) * math.pi
+            pose = make_pose("POINT", scale=85.0, offset=(cx + rx * math.cos(theta), cy + ry * math.sin(theta)))
+            rec.update([wrap_detection(pose)], timestamp=t)
+        self.assertGreaterEqual(len(rec._tracks[0].circle_detector.trajectory), 4)
+
+        # 0.50s of PINCH (> 0.35s grace) resets trail
+        pinch_pose = make_pose("PINCH", scale=85.0)
+        for _ in range(10):
+            t += 0.06
+            states, _ = rec.update([wrap_detection(pinch_pose)], timestamp=t)
+        self.assertEqual(len(states[0].circle_trajectory), 0)
+        self.assertIsNotNone(states[0].circle_reset_reason)
+
+    def test_tolerant_point_while_circle_tracking_active(self) -> None:
+        pose = make_pose("POINT", scale=90.0, offset=(320.0, 260.0))
+        # Foreshorten index toward camera (both PIP and TIP closer to wrist) & relax middle slightly
+        pose[6] = [295.0, 168.0]
+        pose[7] = [296.0, 155.0]
+        pose[8] = [297.0, 144.0]  # tip_wrist ~1.31 (> 1.08), pip_wrist ~1.06
+        pose[12] = [322.0, 158.0]  # middle tip_wrist ~1.13 (< 1.62 and < 1.31/1.08)
+        g_active, _ = classify_gesture(pose, circle_tracking_active=True)
+        self.assertEqual(g_active, GestureType.POINT)
 
 
 if __name__ == "__main__":
