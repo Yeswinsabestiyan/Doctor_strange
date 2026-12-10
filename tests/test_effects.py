@@ -1,0 +1,163 @@
+"""Unit and rendering benchmark tests for the effects/ package."""
+
+from __future__ import annotations
+
+import time
+import unittest
+
+import numpy as np
+
+from effects import (
+    EffectsManager,
+    EnergyString,
+    FadeController,
+    MandalaShield,
+    MysticPortal,
+    ParticleManager,
+    apply_additive_glow,
+)
+from gestures import GestureEvent, GestureEventType, GestureType, HandGestureState
+
+
+class TestEffects(unittest.TestCase):
+    def test_fade_controller_smooth_in_and_out(self) -> None:
+        fade = FadeController(fade_in_speed=4.0, fade_out_speed=2.0)
+        self.assertEqual(fade.alpha, 0.0)
+        fade.activate()
+        a1 = fade.update(0.1)
+        a2 = fade.update(0.15)
+        self.assertGreater(a1, 0.0)
+        self.assertGreater(a2, a1)
+        self.assertAlmostEqual(a2, 1.0, places=5)
+
+        fade.deactivate()
+        a3 = fade.update(0.25)
+        self.assertLess(a3, 1.0)
+        self.assertGreater(a3, 0.0)
+        a4 = fade.update(0.5)
+        self.assertEqual(a4, 0.0)
+
+    def test_particle_manager_lifecycle(self) -> None:
+        pm = ParticleManager(max_particles=50)
+        pm.spawn_ring_sparks((320.0, 240.0), radius=80.0, count=10)
+        self.assertEqual(len(pm.particles), 10)
+
+        layer = np.zeros((480, 640, 3), dtype=np.uint8)
+        pm.render(layer)
+        self.assertGreater(int(layer.sum()), 0)
+
+        pm.update(2.0)  # all particles expire (life <= 0.55)
+        self.assertEqual(len(pm.particles), 0)
+
+    def test_individual_effects_render_and_glow(self) -> None:
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+        shield = MandalaShield()
+        shield.activate((320.0, 240.0), palm_size=80.0)
+        shield.update(0.2)
+        shield_layer = np.zeros_like(frame)
+        shield.render(shield_layer)
+        self.assertGreater(int(shield_layer.sum()), 0)
+
+        portal = MysticPortal()
+        portal.activate((320.0, 240.0), palm_size=80.0)
+        portal.update(0.2)
+        portal_layer = np.zeros_like(frame)
+        portal.render(portal_layer)
+        self.assertGreater(int(portal_layer.sum()), 0)
+
+        energy = EnergyString()
+        energy.activate((200.0, 240.0), (440.0, 240.0), palm_size=80.0)
+        energy.update(0.2)
+        wave_pts = energy.compute_wave_points()
+        # Sine wobble produces non-collinear y variations
+        self.assertGreater(int(np.ptp(wave_pts[:, 1])), 0)
+        energy_layer = np.zeros_like(frame)
+        energy.render(energy_layer)
+        self.assertGreater(int(energy_layer.sum()), 0)
+
+        glowed = apply_additive_glow(frame, shield_layer)
+        # Gaussian blur spreads glow to pixels outside sharp strokes
+        self.assertGreater(int((glowed > 0).sum()), int((shield_layer > 0).sum()))
+
+    def test_effects_manager_integration_and_640x480_fps(self) -> None:
+        mgr = EffectsManager()
+        frame = np.full((480, 640, 3), 20, dtype=np.uint8)
+
+        state = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.OPEN_PALM,
+            confirmed_gesture=GestureType.OPEN_PALM,
+            palm_center=(320.0, 240.0),
+            palm_size=90.0,
+            pinch_point=(300.0, 200.0),
+            index_tip=(310.0, 170.0),
+        )
+        ev = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.PALM_OPEN,
+            gesture=GestureType.OPEN_PALM,
+            palm_center=(320.0, 240.0),
+            palm_size=90.0,
+            pinch_point=(300.0, 200.0),
+            index_tip=(310.0, 170.0),
+        )
+        mgr.update(0.033, [state], [ev])
+
+        # Also activate portal and energy string to stress-test full composite
+        state_pt = HandGestureState(
+            hand_id=1,
+            raw_gesture=GestureType.POINT,
+            confirmed_gesture=GestureType.POINT,
+            palm_center=(480.0, 240.0),
+            palm_size=85.0,
+            pinch_point=(470.0, 200.0),
+            index_tip=(480.0, 180.0),
+        )
+        ev_pt = GestureEvent(
+            hand_id=1,
+            event_type=GestureEventType.POINT_START,
+            gesture=GestureType.POINT,
+            palm_center=(480.0, 240.0),
+            palm_size=85.0,
+            pinch_point=(470.0, 200.0),
+            index_tip=(480.0, 180.0),
+        )
+        mgr.update(0.033, [state, state_pt], [ev_pt])
+
+        # Render 30 frames at 640x480 and check FPS
+        t0 = time.perf_counter()
+        for _ in range(30):
+            mgr.update(0.016, [state, state_pt], [])
+            out = mgr.render(frame)
+        elapsed = time.perf_counter() - t0
+        fps = 30.0 / max(elapsed, 1e-6)
+        self.assertGreater(int(out.sum()), int(frame.sum()))
+        self.assertGreater(fps, 30.0, f"Expected >30 FPS at 640x480, got {fps:.1f} FPS")
+
+        # FIST fades effects out smoothly
+        fist_ev = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.FIST,
+            gesture=GestureType.FIST,
+            palm_center=(320.0, 240.0),
+            palm_size=90.0,
+            pinch_point=(300.0, 200.0),
+            index_tip=(310.0, 170.0),
+        )
+        fist_st = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.FIST,
+            confirmed_gesture=GestureType.FIST,
+            palm_center=(320.0, 240.0),
+            palm_size=90.0,
+        )
+        mgr.update(0.05, [fist_st], [fist_ev])
+        for _ in range(40):
+            mgr.update(0.05, [], [])
+        self.assertEqual(len(mgr._hand_effects), 0)
+        self.assertEqual(len(mgr.particles.particles), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
