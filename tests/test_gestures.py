@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import math
+import random
 import unittest
 
 import numpy as np
 
 from detector import HandDetection, compute_palm_center, compute_palm_size
 from gestures import (
+    CircleConfig,
+    CircleDetector,
     GestureEventType,
     GestureRecognizer,
     GestureType,
@@ -152,6 +156,100 @@ class TestGestures(unittest.TestCase):
             self.assertEqual(evs, [])
         _, evs = rec.update([])
         self.assertEqual([e.event_type for e in evs], [GestureEventType.POINT_END])
+
+    def test_circle_detector_successful_circles_and_distance_normalization(self) -> None:
+        for palm_size, radius, direction in (
+            (50.0, 55.0, 1.0),
+            (120.0, 130.0, -1.0),
+        ):
+            detector = CircleDetector()
+            cx, cy = 320.0, 240.0
+            matches = []
+            # 24 points spanning full 360 degrees
+            for i in range(24):
+                theta = direction * (i / 23.0) * (2.0 * math.pi)
+                pt = (cx + radius * math.cos(theta), cy + radius * math.sin(theta))
+                m = detector.update(pt, palm_size=palm_size, is_pointing=True)
+                if m is not None:
+                    matches.append(m)
+
+            self.assertEqual(len(matches), 1, "Same circle must trigger exactly once")
+            match = matches[0]
+            self.assertAlmostEqual(match.center[0], cx, delta=radius * 0.25)
+            self.assertAlmostEqual(match.center[1], cy, delta=radius * 0.25)
+            self.assertAlmostEqual(match.radius, radius, delta=radius * 0.25)
+            self.assertGreaterEqual(match.circularity, 0.72)
+
+    def test_circle_detector_handles_leading_straight_approach_and_no_retrigger(self) -> None:
+        cfg = CircleConfig(cooldown_frames=10)
+        detector = CircleDetector(config=cfg)
+
+        # Straight approach before starting the circle
+        for i in range(8):
+            self.assertIsNone(detector.update((100.0 + i * 15.0, 240.0), palm_size=80.0))
+
+        # Draw a full circle + extra half-circle tail; should trigger only ONCE
+        cx, cy, r = 320.0, 240.0, 80.0
+        matches = []
+        for i in range(32):
+            theta = (i / 22.0) * (2.0 * math.pi)
+            m = detector.update((cx + r * math.cos(theta), cy + r * math.sin(theta)), palm_size=80.0)
+            if m is not None:
+                matches.append(m)
+        self.assertEqual(len(matches), 1)
+
+    def test_circle_detector_rejects_incomplete_circle(self) -> None:
+        detector = CircleDetector()
+        cx, cy, r = 320.0, 240.0, 90.0
+        # Only 180-degree half-circle arc
+        for i in range(20):
+            theta = (i / 19.0) * math.pi
+            m = detector.update((cx + r * math.cos(theta), cy + r * math.sin(theta)), palm_size=80.0)
+            self.assertIsNone(m)
+
+    def test_circle_detector_rejects_straight_line_movement(self) -> None:
+        detector = CircleDetector()
+        for i in range(30):
+            m = detector.update((80.0 + i * 16.0, 120.0 + i * 8.0), palm_size=80.0)
+            self.assertIsNone(m)
+
+    def test_circle_detector_rejects_random_movement(self) -> None:
+        detector = CircleDetector()
+        rng = random.Random(42)
+        x, y = 320.0, 240.0
+        for _ in range(40):
+            x += rng.uniform(-35.0, 35.0)
+            y += rng.uniform(-35.0, 35.0)
+            m = detector.update((x, y), palm_size=80.0)
+            self.assertIsNone(m)
+
+    def test_circle_recognizer_integration_and_configurable_thresholds(self) -> None:
+        strict_cfg = CircleConfig(min_radius_norm=1.2, circularity_threshold=0.85)
+        rec = GestureRecognizer(debounce_frames=3, circle_config=strict_cfg)
+
+        # Small circle (radius 60, palm_size 80 -> 0.75 < 1.2) should be rejected
+        for i in range(24):
+            theta = (i / 23.0) * (2.0 * math.pi)
+            cx_h = 320.0 + 60.0 * math.cos(theta)
+            cy_h = 240.0 + 60.0 * math.sin(theta)
+            pose = make_pose("POINT", scale=80.0, offset=(cx_h, cy_h))
+            _, evs = rec.update([wrap_detection(pose)])
+            self.assertNotIn(GestureEventType.CIRCLE_COMPLETE, [e.event_type for e in evs])
+
+        # Larger circle (radius 110, palm_size 80 -> 1.375 >= 1.2) should trigger CIRCLE_COMPLETE
+        rec.reset()
+        circle_events = []
+        for i in range(28):
+            theta = (i / 23.0) * (2.0 * math.pi)
+            cx_h = 320.0 + 110.0 * math.cos(theta)
+            cy_h = 240.0 + 110.0 * math.sin(theta)
+            pose = make_pose("POINT", scale=80.0, offset=(cx_h, cy_h))
+            _, evs = rec.update([wrap_detection(pose)])
+            circle_events.extend(e for e in evs if e.event_type == GestureEventType.CIRCLE_COMPLETE)
+
+        self.assertEqual(len(circle_events), 1)
+        self.assertIsNotNone(circle_events[0].circle_center)
+        self.assertIsNotNone(circle_events[0].circle_radius)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,9 @@
-"""Gesture classification and debounced event generation from 21 hand keypoints."""
+"""Gesture classification, circle trajectory detection, and debounced events."""
 
 from __future__ import annotations
 
+import math
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Optional
@@ -50,6 +52,35 @@ class GestureEventType(str, Enum):
     PINCH_END = "PINCH_END"
     POINT_START = "POINT_START"
     POINT_END = "POINT_END"
+    CIRCLE_COMPLETE = "CIRCLE_COMPLETE"
+
+
+@dataclass
+class CircleConfig:
+    """Configurable thresholds for palm-normalized fingertip circle detection."""
+
+    min_trajectory_points: int = 14
+    max_trajectory_points: int = 45
+    max_point_age_frames: int = 60
+    min_step_norm: float = 0.04
+    min_radius_norm: float = 0.45
+    max_radius_norm: float = 4.5
+    min_arc_length_norm: float = 2.4
+    circularity_threshold: float = 0.72
+    completion_angle_rad: float = 1.65 * math.pi
+    min_winding_ratio: float = 0.72
+    max_closure_ratio: float = 1.55
+    cooldown_frames: int = 12
+
+
+@dataclass
+class CircleMatch:
+    """Detected completed circular trajectory result."""
+
+    center: tuple[float, float]
+    radius: float
+    circularity: float
+    sweep_rad: float
 
 
 @dataclass
@@ -63,6 +94,8 @@ class GestureEvent:
     palm_size: float
     pinch_point: tuple[float, float]
     index_tip: tuple[float, float]
+    circle_center: Optional[tuple[float, float]] = None
+    circle_radius: Optional[float] = None
 
 
 @dataclass
@@ -78,6 +111,9 @@ class HandGestureState:
     pinch_point: tuple[float, float] = (0.0, 0.0)
     index_tip: tuple[float, float] = (0.0, 0.0)
     normalized_pinch_distance: float = 0.0
+    circle_trajectory: tuple[tuple[float, float], ...] = ()
+    circle_center: Optional[tuple[float, float]] = None
+    circle_radius: Optional[float] = None
 
 
 def _norm_dist(pts: np.ndarray, idx_a: int, idx_b: int, palm_size: float) -> float:
@@ -151,6 +187,169 @@ def classify_gesture(
     return GestureType.NONE, pinch_dist
 
 
+def _fit_circle_kasa(points: np.ndarray) -> Optional[tuple[float, float, float]]:
+    """Least-squares Kasa circle fit returning (cx, cy, radius) or None if degenerate."""
+    if len(points) < 3:
+        return None
+    mx, my = float(points[:, 0].mean()), float(points[:, 1].mean())
+    u = points[:, 0] - mx
+    v = points[:, 1] - my
+
+    design = np.column_stack((u, v, np.ones(len(points), dtype=np.float64)))
+    rhs = -(u * u + v * v)
+    coeffs, _, rank, _ = np.linalg.lstsq(design, rhs, rcond=None)
+    if rank < 3:
+        return None
+
+    a, b, c = float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
+    cx = mx - 0.5 * a
+    cy = my - 0.5 * b
+    r_sq = 0.25 * (a * a + b * b) - c
+    if r_sq <= 1e-6 or not math.isfinite(r_sq):
+        return None
+    return cx, cy, math.sqrt(r_sq)
+
+
+class CircleDetector:
+    """Tracks an index fingertip trajectory and detects completed circular motions."""
+
+    def __init__(self, config: Optional[CircleConfig] = None) -> None:
+        self.config = config or CircleConfig()
+        self._samples: deque[tuple[float, float, float, int]] = deque(
+            maxlen=self.config.max_trajectory_points
+        )
+        self._frame_idx: int = 0
+        self._cooldown_remaining: int = 0
+
+    def reset(self) -> None:
+        """Clear recorded fingertip trajectory (preserving cooldown if active)."""
+        self._samples.clear()
+
+    def clear_all(self) -> None:
+        """Reset trajectory and cooldown completely."""
+        self._samples.clear()
+        self._cooldown_remaining = 0
+
+    @property
+    def trajectory(self) -> tuple[tuple[float, float], ...]:
+        """Current buffered (x, y) trajectory points."""
+        return tuple((x, y) for x, y, _, _ in self._samples)
+
+    def _prune_old_samples(self) -> None:
+        cutoff = self._frame_idx - self.config.max_point_age_frames
+        while self._samples and self._samples[0][3] < cutoff:
+            self._samples.popleft()
+
+    def _evaluate_segment(
+        self,
+        seg: np.ndarray,
+        mean_palm_size: float,
+    ) -> Optional[CircleMatch]:
+        """Check whether a trajectory segment forms a completed, palm-normalized circle."""
+        cfg = self.config
+        if len(seg) < cfg.min_trajectory_points or mean_palm_size <= 1e-3:
+            return None
+
+        diffs = np.diff(seg, axis=0)
+        seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
+        arc_len_norm = float(seg_lens.sum()) / mean_palm_size
+        if arc_len_norm < cfg.min_arc_length_norm:
+            return None
+
+        fit = _fit_circle_kasa(seg)
+        if fit is None:
+            return None
+        cx, cy, radius = fit
+
+        radius_norm = radius / mean_palm_size
+        if radius_norm < cfg.min_radius_norm or radius_norm > cfg.max_radius_norm:
+            return None
+
+        radial_dists = np.hypot(seg[:, 0] - cx, seg[:, 1] - cy)
+        rmse = float(np.sqrt(np.mean((radial_dists - radius) ** 2)))
+        circularity = max(0.0, 1.0 - rmse / max(radius, 1e-6))
+        if circularity < cfg.circularity_threshold:
+            return None
+
+        angles = np.arctan2(seg[:, 1] - cy, seg[:, 0] - cx)
+        dtheta = (np.diff(angles) + math.pi) % (2.0 * math.pi) - math.pi
+        net_sweep = float(np.sum(dtheta))
+        abs_sweep = abs(net_sweep)
+        if abs_sweep < cfg.completion_angle_rad:
+            return None
+
+        total_abs_dtheta = float(np.sum(np.abs(dtheta)))
+        winding_ratio = abs_sweep / max(total_abs_dtheta, 1e-6)
+        if winding_ratio < cfg.min_winding_ratio:
+            return None
+
+        closure_dist = float(math.hypot(seg[-1, 0] - seg[0, 0], seg[-1, 1] - seg[0, 1]))
+        if closure_dist / max(radius, 1e-6) > cfg.max_closure_ratio:
+            return None
+
+        # Require points to visit at least 3 quadrants around the fitted center
+        dx = seg[:, 0] - cx
+        dy = seg[:, 1] - cy
+        quadrants = set(zip((dx >= 0.0).tolist(), (dy >= 0.0).tolist()))
+        if len(quadrants) < 3:
+            return None
+
+        return CircleMatch(
+            center=(cx, cy),
+            radius=radius,
+            circularity=circularity,
+            sweep_rad=abs_sweep,
+        )
+
+    def update(
+        self,
+        point: tuple[float, float],
+        palm_size: float,
+        is_pointing: bool = True,
+    ) -> Optional[CircleMatch]:
+        """Record a fingertip sample and return a CircleMatch once a circle completes."""
+        self._frame_idx += 1
+        self._prune_old_samples()
+
+        if self._cooldown_remaining > 0:
+            self._cooldown_remaining -= 1
+            if not is_pointing:
+                self._samples.clear()
+            return None
+
+        if not is_pointing or palm_size <= 1e-3:
+            self._samples.clear()
+            return None
+
+        px, py = float(point[0]), float(point[1])
+        if self._samples:
+            lx, ly, _, _ = self._samples[-1]
+            step_norm = math.hypot(px - lx, py - ly) / palm_size
+            if step_norm < self.config.min_step_norm:
+                return None
+
+        self._samples.append((px, py, float(palm_size), self._frame_idx))
+
+        n = len(self._samples)
+        if n < self.config.min_trajectory_points:
+            return None
+
+        pts = np.array([(s[0], s[1]) for s in self._samples], dtype=np.float64)
+        palms = np.array([s[2] for s in self._samples], dtype=np.float64)
+
+        # Evaluate recent suffixes first so leading pre-circle motion does not pollute fit
+        max_start = n - self.config.min_trajectory_points
+        for start_idx in range(max_start, -1, -1):
+            mean_ps = float(palms[start_idx:].mean())
+            match = self._evaluate_segment(pts[start_idx:], mean_ps)
+            if match is not None:
+                self._samples.clear()
+                self._cooldown_remaining = self.config.cooldown_frames
+                return match
+
+        return None
+
+
 @dataclass
 class _DebounceTrack:
     candidate: GestureType = GestureType.NONE
@@ -161,6 +360,7 @@ class _DebounceTrack:
     last_palm_size: float = 1.0
     last_pinch_point: tuple[float, float] = (0.0, 0.0)
     last_index_tip: tuple[float, float] = (0.0, 0.0)
+    circle_detector: CircleDetector = field(default_factory=CircleDetector)
 
 
 class GestureRecognizer:
@@ -171,16 +371,18 @@ class GestureRecognizer:
         debounce_frames: int = 4,
         pinch_threshold: float = 0.42,
         missing_reset_frames: int = 4,
+        circle_config: Optional[CircleConfig] = None,
     ) -> None:
         if not 3 <= debounce_frames <= 5:
             raise ValueError(f"debounce_frames should be between 3 and 5, got {debounce_frames}")
         self.debounce_frames = debounce_frames
         self.pinch_threshold = pinch_threshold
         self.missing_reset_frames = missing_reset_frames
+        self.circle_config = circle_config or CircleConfig()
         self._tracks: dict[int, _DebounceTrack] = {}
 
     def reset(self) -> None:
-        """Clear all debouncing history."""
+        """Clear all debouncing and circle trajectory history."""
         self._tracks.clear()
 
     def _transition_events(
@@ -323,7 +525,13 @@ class GestureRecognizer:
                 pinch_threshold=self.pinch_threshold,
             )
 
-            track = self._tracks.setdefault(det.hand_id, _DebounceTrack())
+            track = self._tracks.get(det.hand_id)
+            if track is None:
+                track = _DebounceTrack(
+                    circle_detector=CircleDetector(config=self.circle_config)
+                )
+                self._tracks[det.hand_id] = track
+
             track.missing_frames = 0
             track.last_palm_center = palm_center
             track.last_palm_size = palm_size
@@ -351,6 +559,29 @@ class GestureRecognizer:
                 pinch_point=pinch_pt,
                 index_tip=index_tip,
             )
+
+            # Track index fingertip circle motion while pointing is active
+            is_pointing = new_confirmed == GestureType.POINT
+            circle_match = track.circle_detector.update(
+                point=index_tip,
+                palm_size=palm_size,
+                is_pointing=is_pointing,
+            )
+            if circle_match is not None:
+                events.append(
+                    GestureEvent(
+                        hand_id=det.hand_id,
+                        event_type=GestureEventType.CIRCLE_COMPLETE,
+                        gesture=new_confirmed,
+                        palm_center=palm_center,
+                        palm_size=palm_size,
+                        pinch_point=pinch_pt,
+                        index_tip=index_tip,
+                        circle_center=circle_match.center,
+                        circle_radius=circle_match.radius,
+                    )
+                )
+
             all_events.extend(events)
 
             states.append(
@@ -364,6 +595,9 @@ class GestureRecognizer:
                     pinch_point=pinch_pt,
                     index_tip=index_tip,
                     normalized_pinch_distance=norm_pinch,
+                    circle_trajectory=track.circle_detector.trajectory,
+                    circle_center=circle_match.center if circle_match else None,
+                    circle_radius=circle_match.radius if circle_match else None,
                 )
             )
 

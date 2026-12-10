@@ -41,6 +41,10 @@ def process_frame(
             )
             pcx, pcy = int(round(det.palm_center[0])), int(round(det.palm_center[1]))
             cv2.circle(output, (pcx, pcy), 5, (255, 255, 255), -1, cv2.LINE_AA)
+        for st in hand_states:
+            if len(st.circle_trajectory) >= 2:
+                pts = np.array(st.circle_trajectory, dtype=np.int32)
+                cv2.polylines(output, [pts], False, (0, 200, 255), 2, cv2.LINE_AA)
 
     return output, detections, hand_states
 

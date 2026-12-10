@@ -20,9 +20,15 @@ class MysticPortal:
         self.radius: float = 95.0
         self.phase: float = 0.0
 
-    def activate(self, center: tuple[float, float], palm_size: float) -> None:
+    def activate(
+        self,
+        center: tuple[float, float],
+        palm_size: float,
+        radius: float | None = None,
+    ) -> None:
         self.center = center
-        self.radius = max(55.0, float(palm_size) * 1.55)
+        target_radius = float(radius) if radius is not None else float(palm_size) * 1.55
+        self.radius = max(55.0, target_radius)
         self.fade.activate()
 
     def deactivate(self) -> None:

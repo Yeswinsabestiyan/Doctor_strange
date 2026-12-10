@@ -104,7 +104,7 @@ class TestEffects(unittest.TestCase):
         )
         mgr.update(0.033, [state], [ev])
 
-        # Also activate portal and energy string to stress-test full composite
+        # Point alone does NOT open portal prematurely; CIRCLE_COMPLETE activates portal
         state_pt = HandGestureState(
             hand_id=1,
             raw_gesture=GestureType.POINT,
@@ -114,7 +114,7 @@ class TestEffects(unittest.TestCase):
             pinch_point=(470.0, 200.0),
             index_tip=(480.0, 180.0),
         )
-        ev_pt = GestureEvent(
+        ev_pt_start = GestureEvent(
             hand_id=1,
             event_type=GestureEventType.POINT_START,
             gesture=GestureType.POINT,
@@ -123,7 +123,24 @@ class TestEffects(unittest.TestCase):
             pinch_point=(470.0, 200.0),
             index_tip=(480.0, 180.0),
         )
-        mgr.update(0.033, [state, state_pt], [ev_pt])
+        mgr.update(0.033, [state, state_pt], [ev_pt_start])
+        self.assertFalse(mgr._hand_effects[1].portal.fade.active)
+
+        ev_circle = GestureEvent(
+            hand_id=1,
+            event_type=GestureEventType.CIRCLE_COMPLETE,
+            gesture=GestureType.POINT,
+            palm_center=(480.0, 240.0),
+            palm_size=85.0,
+            pinch_point=(470.0, 200.0),
+            index_tip=(480.0, 180.0),
+            circle_center=(460.0, 210.0),
+            circle_radius=95.0,
+        )
+        mgr.update(0.033, [state, state_pt], [ev_circle])
+        self.assertTrue(mgr._hand_effects[1].portal.fade.active)
+        self.assertEqual(mgr._hand_effects[1].portal.center, (460.0, 210.0))
+        self.assertAlmostEqual(mgr._hand_effects[1].portal.radius, 95.0)
 
         # Render 30 frames at 640x480 and check FPS
         t0 = time.perf_counter()

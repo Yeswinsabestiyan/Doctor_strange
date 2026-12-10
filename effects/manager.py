@@ -53,10 +53,15 @@ class EffectsManager:
                 fx.energy_string.deactivate()
                 fx.pinch_anchor = None
                 self.particles.spawn_burst(ev.palm_center, count=18)
-            elif ev.event_type == GestureEventType.POINT_START:
-                fx.portal.activate(ev.index_tip, ev.palm_size)
-            elif ev.event_type == GestureEventType.POINT_END:
-                fx.portal.deactivate()
+            elif ev.event_type == GestureEventType.CIRCLE_COMPLETE:
+                portal_center = ev.circle_center if ev.circle_center is not None else ev.index_tip
+                fx.portal.activate(portal_center, ev.palm_size, radius=ev.circle_radius)
+                self.particles.spawn_ring_sparks(
+                    portal_center,
+                    fx.portal.radius,
+                    count=14,
+                    tangential_speed=220.0,
+                )
             elif ev.event_type == GestureEventType.PINCH_START:
                 fx.pinch_anchor = ev.palm_center
                 fx.energy_string.activate(fx.pinch_anchor, ev.pinch_point, ev.palm_size)
@@ -85,10 +90,19 @@ class EffectsManager:
             else:
                 if st.confirmed_gesture != GestureType.OPEN_PALM:
                     fx.shield.deactivate()
-                if st.confirmed_gesture != GestureType.POINT:
-                    fx.portal.deactivate()
                 if st.confirmed_gesture != GestureType.PINCH:
                     fx.energy_string.deactivate()
+
+                if st.confirmed_gesture == GestureType.POINT:
+                    self.particles.spawn(
+                        x=st.index_tip[0],
+                        y=st.index_tip[1],
+                        vx=0.0,
+                        vy=15.0,
+                        life=0.28,
+                        size=2.2,
+                        color=(35, 160, 255),
+                    )
 
                 fx.shield.update(
                     dt,
@@ -98,8 +112,6 @@ class EffectsManager:
                 )
                 fx.portal.update(
                     dt,
-                    center=st.index_tip,
-                    palm_size=st.palm_size,
                     particles=self.particles,
                 )
 
