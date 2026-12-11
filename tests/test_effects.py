@@ -77,9 +77,6 @@ class TestEffects(unittest.TestCase):
         energy = EnergyString()
         energy.activate((200.0, 240.0), (440.0, 240.0), palm_size=80.0)
         energy.update(0.2)
-        wave_pts = energy.compute_wave_points()
-        # Sine wobble produces non-collinear y variations
-        self.assertGreater(int(np.ptp(wave_pts[:, 1])), 0)
         energy_layer = np.zeros_like(frame)
         energy.render(energy_layer)
         self.assertGreater(int(energy_layer.sum()), 0)
@@ -204,57 +201,52 @@ class TestEffects(unittest.TestCase):
         self.assertEqual(len(mgr._hand_effects), 0)
         self.assertEqual(len(mgr.particles.particles), 0)
 
-    def test_pinch_start_captures_actual_pinch_point_as_fixed_anchor(self) -> None:
+    def test_point_drag_captures_anchor_and_caps_length(self) -> None:
+        from effects.energy_string import STRING_MAX_LENGTH_PX
+
         mgr = EffectsManager()
-        start_pinch = (210.0, 185.0)
-        palm = (250.0, 260.0)
+        start_tip = (120.0, 220.0)
+        palm = (140.0, 270.0)
 
         st_start = HandGestureState(
             hand_id=0,
-            raw_gesture=GestureType.PINCH,
-            confirmed_gesture=GestureType.PINCH,
+            raw_gesture=GestureType.POINT,
+            confirmed_gesture=GestureType.POINT,
             palm_center=palm,
             palm_size=85.0,
-            pinch_point=start_pinch,
-            index_tip=start_pinch,
+            pinch_point=start_tip,
+            index_tip=start_tip,
         )
         ev_start = GestureEvent(
             hand_id=0,
-            event_type=GestureEventType.PINCH_START,
-            gesture=GestureType.PINCH,
+            event_type=GestureEventType.POINT_START,
+            gesture=GestureType.POINT,
             palm_center=palm,
             palm_size=85.0,
-            pinch_point=start_pinch,
-            index_tip=start_pinch,
+            pinch_point=start_tip,
+            index_tip=start_tip,
         )
         mgr.update(0.03, [st_start], [ev_start])
-        self.assertEqual(mgr._hand_effects[0].pinch_anchor, start_pinch)
-        self.assertEqual(mgr._hand_effects[0].energy_string.start, start_pinch)
+        self.assertEqual(mgr._hand_effects[0].point_anchor, start_tip)
+        self.assertFalse(mgr._hand_effects[0].energy_string.fade.active)
 
-        # Pull hand to new pinch position; anchor must remain fixed at start_pinch
-        pulled_pinch = (390.0, 210.0)
-        st_hold = HandGestureState(
+        # Drag straight past 0.8 * palm_size -> string activates and caps at STRING_MAX_LENGTH_PX
+        far_tip = (720.0, 220.0)  # 600 px > 480 px
+        st_drag = HandGestureState(
             hand_id=0,
-            raw_gesture=GestureType.PINCH,
-            confirmed_gesture=GestureType.PINCH,
-            palm_center=(420.0, 280.0),
+            raw_gesture=GestureType.POINT,
+            confirmed_gesture=GestureType.POINT,
+            palm_center=(700.0, 270.0),
             palm_size=85.0,
-            pinch_point=pulled_pinch,
-            index_tip=pulled_pinch,
+            pinch_point=far_tip,
+            index_tip=far_tip,
         )
-        ev_hold = GestureEvent(
-            hand_id=0,
-            event_type=GestureEventType.PINCH_HOLD,
-            gesture=GestureType.PINCH,
-            palm_center=(420.0, 280.0),
-            palm_size=85.0,
-            pinch_point=pulled_pinch,
-            index_tip=pulled_pinch,
-        )
-        mgr.update(0.03, [st_hold], [ev_hold])
-        self.assertEqual(mgr._hand_effects[0].pinch_anchor, start_pinch)
-        self.assertEqual(mgr._hand_effects[0].energy_string.start, start_pinch)
-        self.assertEqual(mgr._hand_effects[0].energy_string.end, pulled_pinch)
+        mgr.update(0.04, [st_drag], [])
+        self.assertTrue(mgr._hand_effects[0].energy_string.fade.active)
+        self.assertEqual(mgr._hand_effects[0].energy_string.start, start_tip)
+        end_x, end_y = mgr._hand_effects[0].energy_string._target_end
+        self.assertAlmostEqual(end_x - start_tip[0], STRING_MAX_LENGTH_PX, places=3)
+        self.assertAlmostEqual(end_y, start_tip[1], places=3)
 
     def test_fade_controller_completes_across_30_60_120_fps(self) -> None:
         from effects.base import FadeController
@@ -326,128 +318,69 @@ class TestEffects(unittest.TestCase):
         # 60 FPS should not spawn 2x particles compared to 30 FPS
         self.assertLess(abs(counts[60] - counts[30]), 8)
 
-    def test_energy_string_bind_to_hand_lifecycle_and_400px_pull(self) -> None:
-        from effects.energy_string import BIND_DURATION, DETACH_GRACE, DISSOLVE_DURATION, EnergyStringState
+    def test_point_string_dropout_grace_and_circle_suppression(self) -> None:
+        from effects.energy_string import STRING_CIRCLE_SUPPRESS_DEG, STRING_DROPOUT_GRACE
 
         mgr = EffectsManager()
-        start_pt = (100.0, 240.0)
-        far_pt = (500.0, 240.0)  # 400 px pull must remain a string (SUMMONING)
-        wrist = (480.0, 280.0)
+        start_tip = (150.0, 240.0)
+        drag_tip = (320.0, 240.0)
 
-        st_pinch = HandGestureState(
+        st_start = HandGestureState(
             hand_id=0,
-            raw_gesture=GestureType.PINCH,
-            confirmed_gesture=GestureType.PINCH,
-            palm_center=far_pt,
-            palm_size=90.0,
-            pinch_point=start_pt,
-            index_tip=start_pt,
-            wrist_point=wrist,
+            raw_gesture=GestureType.POINT,
+            confirmed_gesture=GestureType.POINT,
+            palm_center=(160.0, 290.0),
+            palm_size=85.0,
+            pinch_point=start_tip,
+            index_tip=start_tip,
         )
         ev_start = GestureEvent(
             hand_id=0,
-            event_type=GestureEventType.PINCH_START,
-            gesture=GestureType.PINCH,
-            palm_center=far_pt,
-            palm_size=90.0,
-            pinch_point=start_pt,
-            index_tip=start_pt,
+            event_type=GestureEventType.POINT_START,
+            gesture=GestureType.POINT,
+            palm_center=(160.0, 290.0),
+            palm_size=85.0,
+            pinch_point=start_tip,
+            index_tip=start_tip,
         )
-        mgr.update(0.03, [st_pinch], [ev_start])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.SUMMONING)
+        mgr.update(0.04, [st_start], [ev_start])
 
-        # Pull 400 px: must stay SUMMONING
-        st_hold = HandGestureState(
+        st_drag = HandGestureState(
             hand_id=0,
-            raw_gesture=GestureType.PINCH,
-            confirmed_gesture=GestureType.PINCH,
-            palm_center=far_pt,
-            palm_size=90.0,
-            pinch_point=far_pt,
-            index_tip=far_pt,
-            wrist_point=wrist,
+            raw_gesture=GestureType.POINT,
+            confirmed_gesture=GestureType.POINT,
+            palm_center=(320.0, 290.0),
+            palm_size=85.0,
+            pinch_point=drag_tip,
+            index_tip=drag_tip,
         )
-        ev_hold = GestureEvent(
-            hand_id=0,
-            event_type=GestureEventType.PINCH_HOLD,
-            gesture=GestureType.PINCH,
-            palm_center=far_pt,
-            palm_size=90.0,
-            pinch_point=far_pt,
-            index_tip=far_pt,
-        )
-        mgr.update(0.03, [st_hold], [ev_hold])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.SUMMONING)
+        mgr.update(0.04, [st_drag], [])
+        self.assertTrue(mgr._hand_effects[0].energy_string.fade.active)
 
-        # Release pinch -> BINDING -> ATTACHED
-        st_none = HandGestureState(
-            hand_id=0,
-            raw_gesture=GestureType.NONE,
-            confirmed_gesture=GestureType.NONE,
-            palm_center=far_pt,
-            palm_size=90.0,
-            pinch_point=far_pt,
-            index_tip=far_pt,
-            wrist_point=wrist,
-        )
-        ev_end = GestureEvent(
-            hand_id=0,
-            event_type=GestureEventType.PINCH_END,
-            gesture=GestureType.NONE,
-            palm_center=far_pt,
-            palm_size=90.0,
-            pinch_point=far_pt,
-            index_tip=far_pt,
-        )
-        mgr.update(0.03, [st_none], [ev_end])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.BINDING)
-
-        steps_bind = int(round(BIND_DURATION / 0.04)) + 2
-        for _ in range(steps_bind):
-            mgr.update(0.04, [st_none], [])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
-        self.assertTrue(mgr._hand_effects[0].energy_string.is_visible)
-
-        # Short hand loss (< DETACH_GRACE) keeps ATTACHED
-        for _ in range(4):  # 0.16s < 0.40s
-            mgr.update(0.04, [], [])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
-
-        # Hand returns, then new pinch starts while ATTACHED -> old fast-dissolves, new is SUMMONING
-        mgr.update(0.04, [st_none], [])
-        mgr.update(0.04, [st_pinch], [ev_start])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.SUMMONING)
-        self.assertGreaterEqual(len(mgr._hand_effects[0].dissolving_strings), 1)
-
-        # Release -> bind -> attach, then FIST dismisses to DISSOLVING -> INACTIVE
-        mgr.update(0.04, [st_none], [ev_end])
-        for _ in range(steps_bind):
-            mgr.update(0.04, [st_none], [])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
-
-        ev_fist = GestureEvent(
-            hand_id=0,
-            event_type=GestureEventType.FIST,
-            gesture=GestureType.FIST,
-            palm_center=far_pt,
-            palm_size=90.0,
-            pinch_point=far_pt,
-            index_tip=far_pt,
-        )
-        mgr.update(0.04, [st_none], [ev_fist])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.DISSOLVING)
-
-        for _ in range(int(round(DISSOLVE_DURATION / 0.05)) + 5):
+        # Hand lost < STRING_DROPOUT_GRACE (0.25s) -> string stays active
+        for _ in range(3):
             mgr.update(0.05, [], [])
-        self.assertEqual(len(mgr._hand_effects), 0)
+        self.assertTrue(mgr._hand_effects[0].energy_string.fade.active)
 
-        # Prolonged hand loss (> DETACH_GRACE) also dissolves attached string
-        mgr.update(0.04, [st_pinch], [ev_start])
-        mgr.update(0.04, [st_none], [ev_end])
-        for _ in range(steps_bind):
-            mgr.update(0.04, [st_none], [])
-        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
-        for _ in range(int(round((DETACH_GRACE + DISSOLVE_DURATION) / 0.05)) + 6):
+        # Hand returns, then mid-circle (> 120 deg) suppresses string quickly
+        mgr.update(0.04, [st_drag], [])
+        st_circle = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.POINT,
+            confirmed_gesture=GestureType.POINT,
+            palm_center=(320.0, 290.0),
+            palm_size=85.0,
+            pinch_point=drag_tip,
+            index_tip=drag_tip,
+            circle_swept_deg=STRING_CIRCLE_SUPPRESS_DEG + 10.0,
+        )
+        mgr.update(0.04, [st_circle], [])
+        self.assertFalse(mgr._hand_effects[0].energy_string.fade.active)
+
+        # Prolonged hand loss (> STRING_DROPOUT_GRACE) cleans up
+        mgr.update(0.04, [st_start], [ev_start])
+        mgr.update(0.04, [st_drag], [])
+        for _ in range(int(round((STRING_DROPOUT_GRACE + 0.6) / 0.05)) + 4):
             mgr.update(0.05, [], [])
         self.assertEqual(len(mgr._hand_effects), 0)
 

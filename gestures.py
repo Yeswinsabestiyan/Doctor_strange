@@ -637,7 +637,7 @@ class CircleDetector:
                 best_hint = hint
 
         status = "KEEP GOING" if best_progress >= 0.2 else (best_hint or "DRAW A CIRCLE")
-        swept_deg = best_progress * math.degrees(self.config.min_angle_span_rad) if best_preview is not None else 0.0
+        swept_deg = best_progress * math.degrees(self.config.completion_angle_rad) if best_preview is not None else 0.0
         self._last_progress = CircleProgress(
             progress=best_progress,
             preview_circle=best_preview,

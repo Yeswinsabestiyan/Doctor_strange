@@ -38,8 +38,11 @@ python main.py --camera 1
 # Run MediaPipe tracking visualization demo
 python main.py --mode tracking
 
-# Run MediaPipe with live spell confidence + full 21-keypoint diagnostic view
+# Run MediaPipe with live 5-seal confidence + full 21-keypoint diagnostic view
 python main.py --backend mediapipe --diagnostic
+
+# Disable calibrated .npz model to force heuristic classifier only
+python main.py --backend mediapipe --no-calibrated-model
 ```
 
 ## Controls (`magic` mode)
@@ -67,15 +70,17 @@ python main.py --backend mediapipe --diagnostic
 | **Eldritch Shield** | All five fingers extended and spread, palm facing camera |
 | **Dispel (Fist)** | Closed fist cancels active spells |
 
-## Mystic Energy String (Bind-to-Hand)
+## Mystic Energy String (Point-Drag) & Circle Disambiguation
 
-1. **Pinch & Pull (`SUMMONING`)**: Pinch in the air and pull to stretch an Eldritch energy string from the pinch origin to your fingers.
-2. **Release (`BINDING` → `ATTACHED`)**: Release the pinch and the string flies back over `BIND_DURATION` (`0.50 s`) and coils around your wrist as a rotating bracelet with a Verlet-simulated trailing tail (`TAIL_SEGMENTS = 12`).
-3. **Purely Cosmetic**: You can still draw Sling Ring portals, summon shields, or cast two-hand Mirror Dimension while the string is attached.
-4. **Dismiss**: Make a **Fist**, cast **Ward Seal**, start a **new Pinch** (fast-dissolves the previous bracelet), or move your hand out of frame longer than `DETACH_GRACE` (`0.40 s`).
+1. **Point & Drag**: Point with your index finger and drag in a straight line (`displacement > 0.80 * palm_size` and `straightness > 0.70`, hysteresis hide `< 0.45`) to emit a glowing orange/gold energy string from the drag start point to your fingertip, with particles flowing along the line.
+2. **Circle Always Wins**: If the circle detector sees a swept arc `>= 120°` or completes a circle (`CIRCLE_COMPLETE`), the string fades out quickly (`0.15 s`) and the Sling Ring portal opens.
+3. **Stop Pointing / Hand Loss**: Releasing the point fades the string in `0.30 s` with end sparks; brief hand loss `< 0.25 s` coasts without flicker.
 
-Tunable constants in `effects/energy_string.py`:
-- `BIND_DURATION` (`0.50`), `ATTACH_RING_RADIUS_FACTOR` (`0.55`), `TAIL_SEGMENTS` (`12`), `TAIL_STIFFNESS` (`22.0`), `TAIL_DAMPING` (`0.86`), `DETACH_GRACE` (`0.40`), `DISSOLVE_DURATION` (`0.60`), and `STRING_COLOR_*`.
+Tunable constants:
+- `effects/energy_string.py`: `STRING_MIN_DISPLACEMENT_FACTOR` (`0.80`), `STRING_SHOW_STRAIGHTNESS` (`0.70`), `STRING_HIDE_STRAIGHTNESS` (`0.45`), `STRING_CIRCLE_SUPPRESS_DEG` (`120.0`), `STRING_CIRCLE_FADE_DURATION` (`0.15`), `STRING_STOP_FADE_DURATION` (`0.30`), `STRING_DROPOUT_GRACE` (`0.25`), `STRING_FOLLOW_SPEED` (`22.0`), `STRING_MAX_LENGTH_PX` (`480.0`), `STRING_PARTICLE_INTERVAL` (`0.035`), `STRING_COLOR_*`.
+- `effects/portal.py`: `PORTAL_OPEN_SPEED` (`2.4`), `PORTAL_RIPPLE_SPEED` (`1.6`), `PORTAL_STAY_DURATION` (`5.0`), `PORTAL_FOLLOW_SPEED` (`16.0`), `PORTAL_SPAWN_INTERVAL` (`1/30`).
+- `effects/spells.py`: `SPELL_FOLLOW_SPEED` (`16.0`), `SPELL_SPAWN_INTERVAL` (`1/30`), `WARD_RADIUS_FACTOR` (`1.45`), `MIRROR_RADIUS_FACTOR` (`1.65`), `ASTRAL_RADIUS_FACTOR` (`1.50`).
+- `effects/base.py`: `GLOW_HALF_RES` (`True`), `GLOW_DEFAULT_BLUR_KSIZE` (`(15, 15)`).
 
 Try it live with:
 ```bash
