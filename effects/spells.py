@@ -8,14 +8,22 @@ import random
 import cv2
 import numpy as np
 
-from effects.base import FadeController, scale_bgr
+from effects.base import FadeController, scale_bgr, smooth_lerp, smooth_lerp_point
 from effects.particles import ParticleManager
+
+SPELL_FOLLOW_SPEED: float = 16.0
+SPELL_SPAWN_INTERVAL: float = 1.0 / 30.0
+WARD_RADIUS_FACTOR: float = 1.45
+MIRROR_RADIUS_FACTOR: float = 1.65
+ASTRAL_RADIUS_FACTOR: float = 1.50
+SPELL_AMBER_BGR: tuple[int, int, int] = (35, 165, 255)
+SPELL_GOLD_BGR: tuple[int, int, int] = (110, 225, 255)
 
 
 class WardBarrier:
     """Defensive barrier with glowing triangular rune frame for WARD SEAL."""
 
-    def __init__(self, spawn_interval: float = 1.0 / 30.0) -> None:
+    def __init__(self, spawn_interval: float = SPELL_SPAWN_INTERVAL) -> None:
         self.fade = FadeController(fade_in_speed=4.5, fade_out_speed=3.0)
         self.center: tuple[float, float] = (320.0, 240.0)
         self.radius: float = 95.0
@@ -24,8 +32,9 @@ class WardBarrier:
         self._spawn_acc: float = 0.0
 
     def activate(self, center: tuple[float, float], palm_size: float) -> None:
-        self.center = center
-        self.radius = max(55.0, float(palm_size) * 1.45)
+        if not self.fade.is_visible:
+            self.center = center
+            self.radius = max(55.0, float(palm_size) * WARD_RADIUS_FACTOR)
         self.fade.activate()
 
     def deactivate(self) -> None:
@@ -43,9 +52,10 @@ class WardBarrier:
         particles: ParticleManager | None = None,
     ) -> None:
         if center is not None:
-            self.center = center
+            self.center = smooth_lerp_point(self.center, center, SPELL_FOLLOW_SPEED, dt)
         if palm_size is not None:
-            self.radius = max(55.0, float(palm_size) * 1.45)
+            target_r = max(55.0, float(palm_size) * WARD_RADIUS_FACTOR)
+            self.radius = smooth_lerp(self.radius, target_r, SPELL_FOLLOW_SPEED, dt)
         alpha = self.fade.update(dt)
         self.phase = (self.phase + dt * 1.4) % math.tau
         if self.fade.active and alpha > 0.25 and particles is not None:
@@ -115,10 +125,11 @@ class MirrorDimensionEffect:
         center_b: tuple[float, float],
         palm_size: float,
     ) -> None:
-        self.center_a = center_a
-        self.center_b = center_b
-        span = math.hypot(center_b[0] - center_a[0], center_b[1] - center_a[1])
-        self.radius = max(75.0, max(span * 0.65, float(palm_size) * 1.65))
+        if not self.fade.is_visible:
+            self.center_a = center_a
+            self.center_b = center_b
+            span = math.hypot(center_b[0] - center_a[0], center_b[1] - center_a[1])
+            self.radius = max(75.0, max(span * 0.65, float(palm_size) * MIRROR_RADIUS_FACTOR))
         self.fade.activate()
 
     def deactivate(self) -> None:
@@ -137,12 +148,13 @@ class MirrorDimensionEffect:
         particles: ParticleManager | None = None,
     ) -> None:
         if center_a is not None:
-            self.center_a = center_a
+            self.center_a = smooth_lerp_point(self.center_a, center_a, SPELL_FOLLOW_SPEED, dt)
         if center_b is not None:
-            self.center_b = center_b
+            self.center_b = smooth_lerp_point(self.center_b, center_b, SPELL_FOLLOW_SPEED, dt)
         if palm_size is not None:
             span = math.hypot(self.center_b[0] - self.center_a[0], self.center_b[1] - self.center_a[1])
-            self.radius = max(75.0, max(span * 0.65, float(palm_size) * 1.65))
+            target_r = max(75.0, max(span * 0.65, float(palm_size) * MIRROR_RADIUS_FACTOR))
+            self.radius = smooth_lerp(self.radius, target_r, SPELL_FOLLOW_SPEED, dt)
         alpha = self.fade.update(dt)
         self.phase = (self.phase + dt * 1.5) % math.tau
         if self.fade.active and alpha > 0.25 and particles is not None:
@@ -216,8 +228,9 @@ class AstralProjectionEffect:
         self._spawn_acc: float = 0.0
 
     def activate(self, center: tuple[float, float], palm_size: float) -> None:
-        self.center = center
-        self.radius = max(55.0, float(palm_size) * 1.50)
+        if not self.fade.is_visible:
+            self.center = center
+            self.radius = max(55.0, float(palm_size) * ASTRAL_RADIUS_FACTOR)
         self.fade.activate()
 
     def deactivate(self) -> None:
@@ -235,9 +248,10 @@ class AstralProjectionEffect:
         particles: ParticleManager | None = None,
     ) -> None:
         if center is not None:
-            self.center = center
+            self.center = smooth_lerp_point(self.center, center, SPELL_FOLLOW_SPEED, dt)
         if palm_size is not None:
-            self.radius = max(55.0, float(palm_size) * 1.50)
+            target_r = max(55.0, float(palm_size) * ASTRAL_RADIUS_FACTOR)
+            self.radius = smooth_lerp(self.radius, target_r, SPELL_FOLLOW_SPEED, dt)
         alpha = self.fade.update(dt)
         self.phase = (self.phase + dt * 2.5) % math.tau
         if self.fade.active and alpha > 0.25 and particles is not None:

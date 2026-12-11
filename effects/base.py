@@ -7,6 +7,9 @@ import math
 import cv2
 import numpy as np
 
+GLOW_HALF_RES: bool = True
+GLOW_DEFAULT_BLUR_KSIZE: tuple[int, int] = (15, 15)
+
 
 def smooth_lerp(current: float, target: float, speed: float, dt: float) -> float:
     """Frame-rate-independent exponential smoothing toward target."""
@@ -84,17 +87,25 @@ def scale_bgr(color: tuple[int, int, int], alpha: float) -> tuple[int, int, int]
 def apply_additive_glow(
     frame: np.ndarray,
     effect_layer: np.ndarray,
-    blur_ksize: tuple[int, int] = (15, 15),
+    blur_ksize: tuple[int, int] = GLOW_DEFAULT_BLUR_KSIZE,
     glow_strength: float = 0.9,
     core_strength: float = 1.0,
 ) -> np.ndarray:
-    """Apply Gaussian-blurred additive glow + crisp effect core onto BGR frame."""
+    """Apply Gaussian-blurred additive glow (half-res for speed) + crisp effect core onto BGR frame."""
     if not np.any(effect_layer):
         return frame
 
-    kx = blur_ksize[0] | 1
-    ky = blur_ksize[1] | 1
-    blurred = cv2.GaussianBlur(effect_layer, (kx, ky), 0)
+    h, w = effect_layer.shape[:2]
+    if GLOW_HALF_RES and h >= 64 and w >= 64:
+        small = cv2.resize(effect_layer, (w // 2, h // 2), interpolation=cv2.INTER_LINEAR)
+        kx = max(3, (blur_ksize[0] // 2) | 1)
+        ky = max(3, (blur_ksize[1] // 2) | 1)
+        blurred_small = cv2.GaussianBlur(small, (kx, ky), 0)
+        blurred = cv2.resize(blurred_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        kx = blur_ksize[0] | 1
+        ky = blur_ksize[1] | 1
+        blurred = cv2.GaussianBlur(effect_layer, (kx, ky), 0)
 
     glow_part = blurred if glow_strength == 1.0 else cv2.convertScaleAbs(blurred, alpha=glow_strength)
     core_part = effect_layer if core_strength == 1.0 else cv2.convertScaleAbs(effect_layer, alpha=core_strength)
