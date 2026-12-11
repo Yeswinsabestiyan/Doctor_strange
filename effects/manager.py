@@ -2,23 +2,13 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import Iterable
 
 import numpy as np
 
 from effects.base import apply_additive_glow
-from effects.energy_string import (
-    STRING_CIRCLE_FADE_DURATION,
-    STRING_CIRCLE_SUPPRESS_DEG,
-    STRING_DROPOUT_GRACE,
-    STRING_HIDE_STRAIGHTNESS,
-    STRING_MIN_DISPLACEMENT_FACTOR,
-    STRING_SHOW_STRAIGHTNESS,
-    STRING_STOP_FADE_DURATION,
-    EnergyString,
-)
+from effects.energy_string import EnergyString
 from effects.particles import ParticleManager
 from effects.portal import MysticPortal
 from effects.shield import MandalaShield
@@ -55,10 +45,6 @@ class _HandEffects:
     portal: MysticPortal = field(default_factory=MysticPortal)
     energy_string: EnergyString = field(default_factory=EnergyString)
     pinch_anchor: tuple[float, float] | None = None
-    point_anchor: tuple[float, float] | None = None
-    point_last_tip: tuple[float, float] | None = None
-    point_path_len: float = 0.0
-    point_suppressed_by_circle: bool = False
     missing_time: float = 0.0
     # Per-effect grace timers (seconds remaining)
     shield_grace: float = 0.0
@@ -139,7 +125,6 @@ class EffectsManager:
         fx.energy_string.deactivate()
         if include_portal:
             fx.portal.deactivate()
-            fx.pinch_anchor = None
 
     def update(
         self,
@@ -165,30 +150,18 @@ class EffectsManager:
             elif ev.event_type == GestureEventType.CIRCLE_COMPLETE:
                 portal_center = ev.circle_center if ev.circle_center is not None else ev.index_tip
                 fx.portal.activate(portal_center, ev.palm_size, radius=ev.circle_radius)
-                fx.point_suppressed_by_circle = True
-                fx.energy_string.fade_out(duration=STRING_CIRCLE_FADE_DURATION)
                 self.particles.spawn_ring_sparks(
                     portal_center,
                     fx.portal.radius,
                     count=14,
                     tangential_speed=220.0,
                 )
-            elif ev.event_type == GestureEventType.POINT_START:
-                fx.point_anchor = ev.index_tip
-                fx.point_last_tip = ev.index_tip
-                fx.point_path_len = 0.0
-                fx.point_suppressed_by_circle = False
-            elif ev.event_type == GestureEventType.POINT_END:
-                if fx.energy_string.fade.active:
-                    fx.energy_string.fade_out(
-                        duration=STRING_STOP_FADE_DURATION,
-                        particles=self.particles,
-                        end_sparks=5,
-                    )
-                fx.point_anchor = None
-                fx.point_last_tip = None
-                fx.point_path_len = 0.0
-                fx.point_suppressed_by_circle = False
+            elif ev.event_type == GestureEventType.PINCH_START:
+                fx.pinch_anchor = ev.pinch_point
+                fx.energy_string.activate(fx.pinch_anchor, ev.pinch_point, ev.palm_size)
+            elif ev.event_type == GestureEventType.PINCH_END:
+                fx.energy_string.deactivate()
+                fx.pinch_anchor = None
             elif ev.event_type == GestureEventType.SPELL_START:
                 if ev.spell == MysticSpell.WARD_SEAL:
                     self._deactivate_all_hand_spells(fx)
@@ -273,15 +246,15 @@ class EffectsManager:
                     fx.astral.deactivate()
                     fx.channel.deactivate()
                     fx.portal.deactivate()
-                if fx.missing_time >= STRING_DROPOUT_GRACE and fx.energy_string.fade.active:
-                    fx.energy_string.fade_out(duration=STRING_STOP_FADE_DURATION)
+                fx.energy_string.deactivate()
+                fx.pinch_anchor = None
 
                 fx.shield.update(dt, particles=self.particles)
                 fx.ward.update(dt, particles=self.particles)
                 fx.astral.update(dt, particles=self.particles)
                 fx.channel.update(dt, particles=self.particles)
                 fx.portal.update(dt, particles=self.particles)
-                fx.energy_string.update(dt, particles=self.particles)
+                fx.energy_string.update(dt)
             else:
                 fx.missing_time = 0.0
                 spell = st.spell
@@ -329,57 +302,14 @@ class EffectsManager:
                         elif fx.channel_grace <= dt:
                             fx.channel.deactivate()
 
-                    # POINT-drag energy string with circle disambiguation
-                    if st.confirmed_gesture == GestureType.POINT:
-                        if fx.point_anchor is None:
-                            fx.point_anchor = st.index_tip
-                            fx.point_last_tip = st.index_tip
-                            fx.point_path_len = 0.0
-                            fx.point_suppressed_by_circle = False
-                        elif fx.point_last_tip is not None:
-                            fx.point_path_len += math.hypot(
-                                st.index_tip[0] - fx.point_last_tip[0],
-                                st.index_tip[1] - fx.point_last_tip[1],
-                            )
-                            fx.point_last_tip = st.index_tip
-
-                        disp = math.hypot(
-                            st.index_tip[0] - fx.point_anchor[0],
-                            st.index_tip[1] - fx.point_anchor[1],
-                        )
-                        straightness = disp / max(fx.point_path_len, disp, 1e-6)
-
-                        if st.circle_swept_deg >= STRING_CIRCLE_SUPPRESS_DEG:
-                            fx.point_suppressed_by_circle = True
-                            if fx.energy_string.fade.active:
-                                fx.energy_string.fade_out(duration=STRING_CIRCLE_FADE_DURATION)
-                        elif not fx.point_suppressed_by_circle:
-                            if not fx.energy_string.fade.active:
-                                if (
-                                    disp > STRING_MIN_DISPLACEMENT_FACTOR * st.palm_size
-                                    and straightness > STRING_SHOW_STRAIGHTNESS
-                                ):
-                                    fx.energy_string.activate(fx.point_anchor, st.index_tip, st.palm_size)
-                            else:
-                                if straightness < STRING_HIDE_STRAIGHTNESS:
-                                    fx.energy_string.fade_out(
-                                        duration=STRING_STOP_FADE_DURATION,
-                                        particles=self.particles,
-                                        end_sparks=4,
-                                    )
-                                else:
-                                    fx.energy_string.activate(fx.point_anchor, st.index_tip, st.palm_size)
+                    # Basic energy string: visible while PINCH is held, hidden on release
+                    if st.confirmed_gesture == GestureType.PINCH:
+                        if fx.pinch_anchor is None:
+                            fx.pinch_anchor = st.pinch_point
+                        fx.energy_string.activate(fx.pinch_anchor, st.pinch_point, st.palm_size)
                     else:
-                        if fx.energy_string.fade.active:
-                            fx.energy_string.fade_out(
-                                duration=STRING_STOP_FADE_DURATION,
-                                particles=self.particles,
-                                end_sparks=5,
-                            )
-                        fx.point_anchor = None
-                        fx.point_last_tip = None
-                        fx.point_path_len = 0.0
-                        fx.point_suppressed_by_circle = False
+                        fx.energy_string.deactivate()
+                        fx.pinch_anchor = None
 
                 # Time-based particle spawning for POINT/SLING_RING
                 if st.confirmed_gesture == GestureType.POINT or spell == MysticSpell.SLING_RING:
@@ -404,10 +334,8 @@ class EffectsManager:
 
                 fx.energy_string.update(
                     dt,
-                    start=fx.point_anchor,
-                    end=st.index_tip,
-                    palm_size=st.palm_size,
-                    particles=self.particles,
+                    start=fx.pinch_anchor,
+                    end=st.pinch_point,
                 )
 
             # Tick grace timers
@@ -434,27 +362,35 @@ class EffectsManager:
     def render(self, frame: np.ndarray) -> np.ndarray:
         """Render all active effects + particles with Gaussian blur additive glow."""
         has_particles = len(self.particles.particles) > 0
-        has_fx = self.mirror_dimension.is_visible or any(
+        has_glow_fx = self.mirror_dimension.is_visible or any(
             fx.shield.is_visible
             or fx.ward.is_visible
             or fx.astral.is_visible
             or fx.channel.is_visible
             or fx.portal.is_visible
-            or fx.energy_string.is_visible
             for fx in self._hand_effects.values()
         )
-        if not has_particles and not has_fx:
+        has_strings = any(fx.energy_string.is_visible for fx in self._hand_effects.values())
+        if not has_particles and not has_glow_fx and not has_strings:
             return frame
 
-        layer = np.zeros_like(frame)
-        self.mirror_dimension.render(layer)
-        for fx in self._hand_effects.values():
-            fx.shield.render(layer)
-            fx.ward.render(layer)
-            fx.astral.render(layer)
-            fx.channel.render(layer)
-            fx.portal.render(layer)
-            fx.energy_string.render(layer)
-        self.particles.render(layer)
+        out = frame
+        if has_particles or has_glow_fx:
+            layer = np.zeros_like(frame)
+            self.mirror_dimension.render(layer)
+            for fx in self._hand_effects.values():
+                fx.shield.render(layer)
+                fx.ward.render(layer)
+                fx.astral.render(layer)
+                fx.channel.render(layer)
+                fx.portal.render(layer)
+            self.particles.render(layer)
+            out = apply_additive_glow(frame, layer, blur_ksize=self.blur_ksize)
 
-        return apply_additive_glow(frame, layer, blur_ksize=self.blur_ksize)
+        if has_strings:
+            if out is frame:
+                out = frame.copy()
+            for fx in self._hand_effects.values():
+                fx.energy_string.render(out)
+
+        return out
