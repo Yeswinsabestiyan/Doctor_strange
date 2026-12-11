@@ -18,7 +18,6 @@ from effects.spells import (
     MysticalChannelingEffect,
     WardBarrier,
 )
-from effects.energy_string import EnergyStringState
 from gestures import GestureEvent, GestureEventType, GestureType, HandGestureState
 from pose_classifier import MysticSpell
 
@@ -166,12 +165,9 @@ class EffectsManager:
                     fx.pinch_anchor = ev.pinch_point
                 fx.energy_string.activate(fx.pinch_anchor, ev.pinch_point, ev.palm_size)
             elif ev.event_type == GestureEventType.PINCH_END:
-                # Clear anchor for this hand; frame-level logic handles sword persistence
+                fx.energy_string.deactivate()
+                self._start_grace(fx, "string")
                 fx.pinch_anchor = None
-                # Only fully deactivate if sword is not active
-                if not fx.energy_string.is_sword_active:
-                    fx.energy_string.deactivate()
-                    self._start_grace(fx, "string")
             elif ev.event_type == GestureEventType.SPELL_START:
                 if ev.spell == MysticSpell.WARD_SEAL:
                     self._deactivate_all_hand_spells(fx)
@@ -248,11 +244,6 @@ class EffectsManager:
         POINT_SPAWN_INTERVAL = 0.05  # 20 Hz particle spawn rate
         self._point_spawn_accumulator = getattr(self, '_point_spawn_accumulator', 0.0)
 
-        # Detect two-hand pinch for sword control
-        two_hand_pinch = len(pinched_hands) >= 2 and not mirror_active
-        left_pinch = pinched_hands[0].pinch_point if len(pinched_hands) >= 1 else None
-        right_pinch = pinched_hands[1].pinch_point if len(pinched_hands) >= 2 else None
-
         to_remove: list[int] = []
         for hand_id, fx in self._hand_effects.items():
             st = state_by_id.get(hand_id)
@@ -315,15 +306,7 @@ class EffectsManager:
                         elif fx.channel_grace <= dt:
                             fx.channel.deactivate()
 
-                    # Don't deactivate energy string if it's forming a sword, active, or controlled by two hands
-                    other_hand_pinching = any(
-                        h.confirmed_gesture == GestureType.PINCH and h.hand_id != hand_id
-                        for h in state_list
-                    )
-                    if (st.confirmed_gesture != GestureType.PINCH
-                            and fx.energy_string.fade.active
-                            and fx.energy_string.state == EnergyStringState.SUMMONING
-                            and not (fx.energy_string.is_sword_active and other_hand_pinching)):
+                    if st.confirmed_gesture != GestureType.PINCH and fx.energy_string.fade.active:
                         fx.energy_string.deactivate()
 
                 # Time-based particle spawning for POINT/SLING_RING
@@ -347,26 +330,13 @@ class EffectsManager:
                 fx.channel.update(dt, center=st.palm_center, tip=st.index_tip, palm_size=st.palm_size, particles=self.particles)
                 fx.portal.update(dt, particles=self.particles)
 
-                # Determine energy string control points
-                if two_hand_pinch and fx.energy_string.is_sword_active:
-                    # Two-hand control for active sword
-                    start_pt = fx.pinch_anchor if fx.pinch_anchor is not None else st.palm_center
-                    end_pt = st.pinch_point
-                    left_pos = left_pinch
-                    right_pos = right_pinch
-                elif not mirror_active and len(pinched_hands) >= 2 and st.confirmed_gesture == GestureType.PINCH:
-                    # Two-hand pinch but sword not yet active - use first hand as anchor
+                if not mirror_active and len(pinched_hands) >= 2 and st.confirmed_gesture == GestureType.PINCH:
                     other = next((h for h in pinched_hands if h.hand_id != hand_id), None)
                     start_pt = st.pinch_point
                     end_pt = other.pinch_point if other is not None else st.palm_center
-                    left_pos = None
-                    right_pos = None
                 else:
-                    # Single hand control
                     start_pt = fx.pinch_anchor if fx.pinch_anchor is not None else st.palm_center
                     end_pt = st.pinch_point
-                    left_pos = None
-                    right_pos = None
 
                 fx.energy_string.update(
                     dt,
@@ -374,8 +344,6 @@ class EffectsManager:
                     end=end_pt,
                     palm_size=st.palm_size,
                     particles=self.particles,
-                    left_hand_pos=left_pos,
-                    right_hand_pos=right_pos,
                 )
 
             # Tick grace timers
