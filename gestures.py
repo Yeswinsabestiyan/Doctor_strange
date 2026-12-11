@@ -207,6 +207,7 @@ class HandGestureState:
     palm_size: float = 1.0
     pinch_point: tuple[float, float] = (0.0, 0.0)
     index_tip: tuple[float, float] = (0.0, 0.0)
+    wrist_point: Optional[tuple[float, float]] = None
     normalized_pinch_distance: float = 0.0
     circle_trajectory: tuple[tuple[float, float], ...] = ()
     circle_center: Optional[tuple[float, float]] = None
@@ -1187,6 +1188,7 @@ class GestureRecognizer:
                     palm_size=palm_size,
                     pinch_point=pinch_pt,
                     index_tip=index_tip,
+                    wrist_point=(float(pts[WRIST_IDX, 0]), float(pts[WRIST_IDX, 1])),
                     normalized_pinch_distance=norm_pinch,
                     circle_trajectory=track.circle_detector.trajectory,
                     circle_center=circle_match.center if circle_match else None,
