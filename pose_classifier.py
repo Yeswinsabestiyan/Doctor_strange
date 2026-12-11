@@ -417,6 +417,7 @@ class MysticPoseClassifier:
         enable_stage2_only: bool = False,
         calibrated_model: Optional[CalibratedPoseModel] = None,
         exclude_mystical_channeling: bool = True,
+        calibrated_confidence_threshold: float = 0.65,
     ) -> None:
         self.min_confidence = min_confidence
         self.min_margin = min_margin
@@ -424,6 +425,7 @@ class MysticPoseClassifier:
         self.enable_stage2_only = enable_stage2_only
         self.calibrated_model = calibrated_model
         self.exclude_mystical_channeling = exclude_mystical_channeling
+        self.calibrated_confidence_threshold = float(calibrated_confidence_threshold)
 
     def score_single_hand(self, feat: HandPoseFeatures) -> tuple[dict[MysticSpell, float], float, float]:
         """Compute reference-aligned heuristic scores in [0, 1] for single-hand poses."""
@@ -542,7 +544,8 @@ class MysticPoseClassifier:
                     cand_conf = _clamp01(pair_min * (0.45 + 0.55 * prox))
                     mirror_pair_conf = max(mirror_pair_conf, cand_conf)
 
-        # If a real-hand CalibratedPoseModel is loaded, use its calibrated probabilities
+        # If a real-hand CalibratedPoseModel is loaded, use it ONLY when top probability is confident;
+        # otherwise fall back to the heuristic classifier.
         if self.calibrated_model is not None:
             vec = extract_frame_feature_vector(detections)
             probs = self.calibrated_model.predict_proba(vec)
@@ -558,28 +561,29 @@ class MysticPoseClassifier:
             top_spell, top_conf = ranked[0]
             second_conf = ranked[1][1] if len(ranked) > 1 else 0.0
 
-            if max_fist >= max(0.70, top_conf + 0.12):
-                chosen_spell, chosen_conf = MysticSpell.FIST, max_fist
-            elif none_prob > top_conf or top_conf < self.min_confidence or (top_conf - second_conf) < self.min_margin:
-                chosen_spell, chosen_conf = MysticSpell.NONE, top_conf
-            else:
-                chosen_spell, chosen_conf = top_spell, top_conf
+            if top_conf >= self.calibrated_confidence_threshold and none_prob <= top_conf:
+                if max_fist >= max(0.70, top_conf + 0.12):
+                    chosen_spell, chosen_conf = MysticSpell.FIST, max_fist
+                elif (top_conf - second_conf) < self.min_margin:
+                    chosen_spell, chosen_conf = MysticSpell.NONE, top_conf
+                else:
+                    chosen_spell, chosen_conf = top_spell, top_conf
 
-            if chosen_spell == MysticSpell.MIRROR_DIMENSION and len(detections) >= 2:
-                for hid in per_hand_results:
-                    per_hand_results[hid].spell = MysticSpell.MIRROR_DIMENSION
-                    per_hand_results[hid].confidence = chosen_conf
-                    per_hand_results[hid].scores[MysticSpell.MIRROR_DIMENSION] = chosen_conf
+                if chosen_spell == MysticSpell.MIRROR_DIMENSION and len(detections) >= 2:
+                    for hid in per_hand_results:
+                        per_hand_results[hid].spell = MysticSpell.MIRROR_DIMENSION
+                        per_hand_results[hid].confidence = chosen_conf
+                        per_hand_results[hid].scores[MysticSpell.MIRROR_DIMENSION] = chosen_conf
 
-            return (
-                PoseClassificationResult(
-                    spell=chosen_spell,
-                    confidence=chosen_conf,
-                    scores=cal_scores,
-                    fist_confidence=max_fist,
-                ),
-                per_hand_results,
-            )
+                return (
+                    PoseClassificationResult(
+                        spell=chosen_spell,
+                        confidence=chosen_conf,
+                        scores=cal_scores,
+                        fist_confidence=max_fist,
+                    ),
+                    per_hand_results,
+                )
 
         agg_scores = {sp: 0.0 for sp in SIX_SPELLS}
         max_fist = 0.0

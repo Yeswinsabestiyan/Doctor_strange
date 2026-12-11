@@ -543,9 +543,27 @@ def draw_hud(
     )
 
     if ui.show_test_panel and ui.splash_remaining <= 0.0:
-        scores = hand_states[0].spell_scores if hand_states else {sp: 0.0 for sp in SIX_SPELLS}
-        active_sp = hand_states[0].spell if hand_states else MysticSpell.NONE
-        _draw_spell_test_panel(frame, scores, active_sp)
+        merged_scores: dict[MysticSpell, float] = {sp: 0.0 for sp in SIX_SPELLS}
+        active_sp = MysticSpell.NONE
+        raw_gest = "NONE"
+        circle_reason = ui.sticky_reset_reason or ""
+        for st in hand_states:
+            for sp, sc in st.spell_scores.items():
+                if sc > merged_scores.get(sp, 0.0):
+                    merged_scores[sp] = sc
+            if st.spell != MysticSpell.NONE and active_sp == MysticSpell.NONE:
+                active_sp = st.spell
+            if st.raw_gesture.value != "NONE" and raw_gest == "NONE":
+                raw_gest = st.raw_gesture.value
+            if st.circle_reset_reason and not circle_reason:
+                circle_reason = st.circle_reset_reason
+        _draw_spell_test_panel(
+            frame,
+            merged_scores,
+            active_sp,
+            raw_gesture=raw_gest,
+            circle_reason=circle_reason,
+        )
 
     # Compact gesture guide overlay (if toggled or startup splash active)
     if ui.show_guide and ui.splash_remaining <= 0.0:
@@ -570,10 +588,19 @@ def _draw_spell_test_panel(
     frame: np.ndarray,
     scores: dict[MysticSpell, float],
     active_spell: MysticSpell,
+    raw_gesture: str = "NONE",
+    circle_reason: str = "",
 ) -> None:
-    """Calibration/testing panel showing all 6 mystic gesture names and live confidences."""
+    """Diagnostic panel showing the 5 active mystic seals, confirmed spell, raw gesture, and circle hint."""
     h, w = frame.shape[:2]
-    box_w, box_h = 278, 178
+    active_five = (
+        MysticSpell.WARD_SEAL,
+        MysticSpell.MIRROR_DIMENSION,
+        MysticSpell.SLING_RING,
+        MysticSpell.ASTRAL_PROJECTION,
+        MysticSpell.ELDRITCH_SHIELD,
+    )
+    box_w, box_h = 290, 196
     x0, y0 = max(10, w - box_w - 10), 42
     overlay = frame.copy()
     cv2.rectangle(overlay, (x0, y0), (x0 + box_w, y0 + box_h), (12, 16, 26), -1)
@@ -582,10 +609,10 @@ def _draw_spell_test_panel(
 
     cv2.putText(
         frame,
-        "MYSTIC SEAL CONFIDENCE",
+        "MYSTIC SEAL DIAGNOSTICS",
         (x0 + 10, y0 + 20),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.48,
+        0.46,
         (90, 225, 255),
         1,
         cv2.LINE_AA,
@@ -597,10 +624,9 @@ def _draw_spell_test_panel(
         MysticSpell.SLING_RING: "SLING RING",
         MysticSpell.ASTRAL_PROJECTION: "ASTRAL PROJECTION",
         MysticSpell.ELDRITCH_SHIELD: "ELDRITCH SHIELD",
-        MysticSpell.MYSTICAL_CHANNELING: "MYSTICAL CHANNEL",
     }
 
-    for idx, sp in enumerate(SIX_SPELLS):
+    for idx, sp in enumerate(active_five):
         conf = max(0.0, min(1.0, float(scores.get(sp, 0.0))))
         row_y = y0 + 42 + idx * 22
         is_winner = sp == active_spell
@@ -615,12 +641,34 @@ def _draw_spell_test_panel(
             1,
             cv2.LINE_AA,
         )
-        bar_x, bar_y, bar_w, bar_h = x0 + 190, row_y - 9, 76, 8
+        bar_x, bar_y, bar_w, bar_h = x0 + 196, row_y - 9, 80, 8
         cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (50, 55, 65), -1)
         fw = int(round(bar_w * conf))
         if fw > 0:
             bar_col = (90, 255, 150) if is_winner else (50, 180, 255)
             cv2.rectangle(frame, (bar_x, bar_y), (bar_x + fw, bar_y + bar_h), bar_col, -1)
+
+    cv2.putText(
+        frame,
+        f"Confirmed: {active_spell.value} | Raw: {raw_gesture}",
+        (x0 + 10, y0 + 158),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.38,
+        (190, 235, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    reason_line = f"Circle: {circle_reason[:34]}" if circle_reason else "Circle: OK"
+    cv2.putText(
+        frame,
+        reason_line,
+        (x0 + 10, y0 + 178),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.38,
+        (120, 185, 255) if circle_reason else (140, 230, 160),
+        1,
+        cv2.LINE_AA,
+    )
 
 
 def _draw_gesture_guide_box(frame: np.ndarray) -> None:
@@ -631,11 +679,10 @@ def _draw_gesture_guide_box(frame: np.ndarray) -> None:
         "  3. SLING RING + CIRC  -> Portal",
         "  4. ASTRAL PROJECTION  -> Astral Aura",
         "  5. ELDRITCH SHIELD    -> Mandala Shield",
-        "  6. MYSTICAL CHANNEL   -> Energy Focus",
         "  FIST                  -> Dispel All",
     ]
     x0, y0 = 14, 172
-    box_w, box_h = 345, 180
+    box_w, box_h = 345, 160
     overlay = frame.copy()
     cv2.rectangle(overlay, (x0, y0), (x0 + box_w, y0 + box_h), (12, 16, 28), -1)
     cv2.addWeighted(overlay, 0.75, frame, 0.25, 0.0, frame)
@@ -782,6 +829,7 @@ def run_app(
     show_splash: bool = True,
     show_test_panel: bool = False,
     calibrated_model_path: Optional[str | Path] = None,
+    use_calibrated_model: bool = True,
     backend: str = "mediapipe",  # Changed default from "yolo" to "mediapipe"
 ) -> bool:
     """Launch webcam loop for Doctor Strange Hand Gesture Magic. Press 'q' to exit."""
@@ -804,10 +852,11 @@ def run_app(
         else "calibration_data/mystic_model.npz"
     )
     cal_model = None
-    cal_path = Path(default_cal if calibrated_model_path is None else calibrated_model_path)
-    if cal_path.is_file():
-        cal_model = CalibratedPoseModel.load(cal_path)
-        print(f"Loaded calibrated {backend_key} gesture model: {cal_path}")
+    if use_calibrated_model:
+        cal_path = Path(default_cal if calibrated_model_path is None else calibrated_model_path)
+        if cal_path.is_file():
+            cal_model = CalibratedPoseModel.load(cal_path)
+            print(f"Loaded calibrated {backend_key} gesture model: {cal_path}")
 
     print(f"Active detector backend: {backend_key.upper()}")
 
@@ -964,6 +1013,11 @@ def main() -> None:
         default=None,
         help="Optional calibrated pose model (.npz) path",
     )
+    parser.add_argument(
+        "--no-calibrated-model",
+        action="store_true",
+        help="Disable loading any calibrated .npz gesture model (use heuristic classifier only)",
+    )
     args = parser.parse_args()
 
     if args.mode == "tracking":
@@ -999,6 +1053,7 @@ def main() -> None:
             show_splash=not (args.no_splash or diag),
             show_test_panel=args.test_mode or diag,
             calibrated_model_path=args.calibrated_model,
+            use_calibrated_model=not args.no_calibrated_model,
             backend=args.backend,
         )
     raise SystemExit(0 if ok else 1)

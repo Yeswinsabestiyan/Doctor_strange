@@ -177,6 +177,7 @@ class CircleProgress:
     status_text: str = "DRAW A CIRCLE"
     reset_reason: Optional[str] = None
     point_count: int = 0
+    swept_angle_deg: float = 0.0
 
 
 @dataclass
@@ -216,6 +217,7 @@ class HandGestureState:
     circle_preview: Optional[tuple[float, float, float]] = None
     circle_status: str = "DRAW A CIRCLE"
     circle_reset_reason: Optional[str] = None
+    circle_swept_deg: float = 0.0
     spell: MysticSpell = MysticSpell.NONE
     spell_confidence: float = 0.0
     spell_scores: dict[MysticSpell, float] = field(default_factory=dict)
@@ -625,6 +627,7 @@ class CircleDetector:
                     status_text="CIRCLE DETECTED",
                     reset_reason=None,
                     point_count=0,
+                    swept_angle_deg=360.0,
                 )
                 return match
             if prog >= best_progress:
@@ -634,12 +637,14 @@ class CircleDetector:
                 best_hint = hint
 
         status = "KEEP GOING" if best_progress >= 0.2 else (best_hint or "DRAW A CIRCLE")
+        swept_deg = best_progress * math.degrees(self.config.min_angle_span_rad) if best_preview is not None else 0.0
         self._last_progress = CircleProgress(
             progress=best_progress,
             preview_circle=best_preview,
             status_text=status,
             reset_reason=None,
             point_count=n,
+            swept_angle_deg=swept_deg,
         )
         return None
 
@@ -1197,6 +1202,7 @@ class GestureRecognizer:
                     circle_preview=prog.preview_circle,
                     circle_status=prog.status_text,
                     circle_reset_reason=prog.reset_reason,
+                    circle_swept_deg=prog.swept_angle_deg,
                     spell=track.spell_state.confirmed,
                     spell_confidence=track.spell_state.ema_scores.get(track.spell_state.confirmed, 0.0),
                     spell_scores=dict(track.spell_state.ema_scores),
