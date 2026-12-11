@@ -22,6 +22,20 @@ from gestures import GestureEvent, GestureEventType, GestureType, HandGestureSta
 from pose_classifier import MysticSpell
 
 
+# Smoothstep easing function for natural fade transitions
+def smoothstep(x: float) -> float:
+    """Smoothstep easing: 3x² - 2x³ for 0 ≤ x ≤ 1."""
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
+# Grace period constants (seconds) - prevents flicker on gesture transitions
+GRACE_PERIOD_SPELL = 0.35    # Grace after spell deactivation
+GRACE_PERIOD_PORTAL = 0.45   # Longer grace for portal completion
+GRACE_PERIOD_SHIELD = 0.25   # Shield/ward grace
+GRACE_PERIOD_STRING = 0.20   # Energy string grace
+
+
 @dataclass
 class _HandEffects:
     shield: MandalaShield = field(default_factory=MandalaShield)
@@ -31,6 +45,13 @@ class _HandEffects:
     portal: MysticPortal = field(default_factory=MysticPortal)
     energy_string: EnergyString = field(default_factory=EnergyString)
     pinch_anchor: tuple[float, float] | None = None
+    # Per-effect grace timers (seconds remaining)
+    shield_grace: float = 0.0
+    ward_grace: float = 0.0
+    astral_grace: float = 0.0
+    channel_grace: float = 0.0
+    portal_grace: float = 0.0
+    string_grace: float = 0.0
 
 
 class EffectsManager:
@@ -48,6 +69,46 @@ class EffectsManager:
     def has_active_portal(self) -> bool:
         """Return True if any hand currently has an active portal."""
         return any(fx.portal.fade.active for fx in self._hand_effects.values())
+
+    def _start_grace(self, fx: _HandEffects, effect_type: str) -> None:
+        """Start grace period for an effect to prevent flicker."""
+        if effect_type == "shield":
+            fx.shield_grace = GRACE_PERIOD_SHIELD
+        elif effect_type == "ward":
+            fx.ward_grace = GRACE_PERIOD_SPELL
+        elif effect_type == "astral":
+            fx.astral_grace = GRACE_PERIOD_SPELL
+        elif effect_type == "channel":
+            fx.channel_grace = GRACE_PERIOD_SPELL
+        elif effect_type == "portal":
+            fx.portal_grace = GRACE_PERIOD_PORTAL
+        elif effect_type == "string":
+            fx.string_grace = GRACE_PERIOD_STRING
+
+    def _tick_grace(self, fx: _HandEffects, dt: float) -> None:
+        """Decrement all grace timers."""
+        fx.shield_grace = max(0.0, fx.shield_grace - dt)
+        fx.ward_grace = max(0.0, fx.ward_grace - dt)
+        fx.astral_grace = max(0.0, fx.astral_grace - dt)
+        fx.channel_grace = max(0.0, fx.channel_grace - dt)
+        fx.portal_grace = max(0.0, fx.portal_grace - dt)
+        fx.string_grace = max(0.0, fx.string_grace - dt)
+
+    def _is_in_grace(self, fx: _HandEffects, effect_type: str) -> bool:
+        """Check if effect is in grace period."""
+        if effect_type == "shield":
+            return fx.shield_grace > 0.0
+        elif effect_type == "ward":
+            return fx.ward_grace > 0.0
+        elif effect_type == "astral":
+            return fx.astral_grace > 0.0
+        elif effect_type == "channel":
+            return fx.channel_grace > 0.0
+        elif effect_type == "portal":
+            return fx.portal_grace > 0.0
+        elif effect_type == "string":
+            return fx.string_grace > 0.0
+        return False
 
     def _deactivate_all_hand_spells(self, fx: _HandEffects, include_portal: bool = False) -> None:
         fx.shield.deactivate()
@@ -98,6 +159,7 @@ class EffectsManager:
                 fx.energy_string.activate(fx.pinch_anchor, ev.pinch_point, ev.palm_size)
             elif ev.event_type == GestureEventType.PINCH_END:
                 fx.energy_string.deactivate()
+                self._start_grace(fx, "string")
                 fx.pinch_anchor = None
             elif ev.event_type == GestureEventType.SPELL_START:
                 if ev.spell == MysticSpell.WARD_SEAL:
@@ -130,12 +192,16 @@ class EffectsManager:
                     self.mirror_dimension.deactivate()
                 elif ev.spell == MysticSpell.WARD_SEAL:
                     fx.ward.deactivate()
+                    self._start_grace(fx, "ward")
                 elif ev.spell == MysticSpell.ELDRITCH_SHIELD:
                     fx.shield.deactivate()
+                    self._start_grace(fx, "shield")
                 elif ev.spell == MysticSpell.ASTRAL_PROJECTION:
                     fx.astral.deactivate()
+                    self._start_grace(fx, "astral")
                 elif ev.spell == MysticSpell.MYSTICAL_CHANNELING:
                     fx.channel.deactivate()
+                    self._start_grace(fx, "channel")
 
         # Check frame-level two-hand Mirror Dimension active state
         mirror_active = any(st.spell == MysticSpell.MIRROR_DIMENSION for st in state_list) and len(state_list) >= 2
@@ -161,11 +227,23 @@ class EffectsManager:
             st for st in state_list if st.confirmed_gesture == GestureType.PINCH
         ]
 
+        # Time-based particle spawning for POINT/SLING_RING (spawn every N seconds)
+        POINT_SPAWN_INTERVAL = 0.05  # 20 Hz particle spawn rate
+        self._point_spawn_accumulator = getattr(self, '_point_spawn_accumulator', 0.0)
+
         to_remove: list[int] = []
         for hand_id, fx in self._hand_effects.items():
             st = state_by_id.get(hand_id)
             if st is None:
+                # Hand lost - start grace periods for all effects
                 self._deactivate_all_hand_spells(fx, include_portal=True)
+                self._start_grace(fx, "shield")
+                self._start_grace(fx, "ward")
+                self._start_grace(fx, "astral")
+                self._start_grace(fx, "channel")
+                self._start_grace(fx, "portal")
+                self._start_grace(fx, "string")
+
                 fx.shield.update(dt, particles=self.particles)
                 fx.ward.update(dt, particles=self.particles)
                 fx.astral.update(dt, particles=self.particles)
@@ -177,39 +255,53 @@ class EffectsManager:
                 if mirror_active:
                     self._deactivate_all_hand_spells(fx)
                 else:
-                    if spell == MysticSpell.ELDRITCH_SHIELD or st.confirmed_gesture == GestureType.OPEN_PALM:
+                    # Shield/Ward with grace period - don't deactivate immediately
+                    should_shield = spell == MysticSpell.ELDRITCH_SHIELD or st.confirmed_gesture == GestureType.OPEN_PALM
+                    if should_shield:
                         fx.shield.activate(st.palm_center, st.palm_size)
-                    else:
+                    elif not self._is_in_grace(fx, "shield"):
                         fx.shield.deactivate()
+                        self._start_grace(fx, "shield")
 
-                    if spell == MysticSpell.WARD_SEAL:
+                    should_ward = spell == MysticSpell.WARD_SEAL
+                    if should_ward:
                         fx.ward.activate(st.palm_center, st.palm_size)
-                    else:
+                    elif not self._is_in_grace(fx, "ward"):
                         fx.ward.deactivate()
+                        self._start_grace(fx, "ward")
 
-                    if spell == MysticSpell.ASTRAL_PROJECTION:
+                    should_astral = spell == MysticSpell.ASTRAL_PROJECTION
+                    if should_astral:
                         fx.astral.activate(st.palm_center, st.palm_size)
-                    else:
+                    elif not self._is_in_grace(fx, "astral"):
                         fx.astral.deactivate()
+                        self._start_grace(fx, "astral")
 
-                    if spell == MysticSpell.MYSTICAL_CHANNELING:
+                    should_channel = spell == MysticSpell.MYSTICAL_CHANNELING
+                    if should_channel:
                         fx.channel.activate(st.palm_center, st.index_tip, st.palm_size)
-                    else:
+                    elif not self._is_in_grace(fx, "channel"):
                         fx.channel.deactivate()
+                        self._start_grace(fx, "channel")
 
                     if st.confirmed_gesture != GestureType.PINCH:
                         fx.energy_string.deactivate()
+                        self._start_grace(fx, "string")
 
+                # Time-based particle spawning for POINT/SLING_RING
                 if st.confirmed_gesture == GestureType.POINT or spell == MysticSpell.SLING_RING:
-                    self.particles.spawn(
-                        x=st.index_tip[0],
-                        y=st.index_tip[1],
-                        vx=0.0,
-                        vy=15.0,
-                        life=0.28,
-                        size=2.2,
-                        color=(35, 160, 255),
-                    )
+                    self._point_spawn_accumulator += dt
+                    while self._point_spawn_accumulator >= POINT_SPAWN_INTERVAL:
+                        self._point_spawn_accumulator -= POINT_SPAWN_INTERVAL
+                        self.particles.spawn(
+                            x=st.index_tip[0],
+                            y=st.index_tip[1],
+                            vx=0.0,
+                            vy=15.0,
+                            life=0.28,
+                            size=2.2,
+                            color=(35, 160, 255),
+                        )
 
                 fx.shield.update(dt, center=st.palm_center, palm_size=st.palm_size, particles=self.particles)
                 fx.ward.update(dt, center=st.palm_center, palm_size=st.palm_size, particles=self.particles)
@@ -233,6 +325,10 @@ class EffectsManager:
                     particles=self.particles,
                 )
 
+            # Tick grace timers
+            self._tick_grace(fx, dt)
+
+            # Clean up hands with no active effects and no grace remaining
             if (
                 st is None
                 and not fx.shield.is_visible
@@ -241,6 +337,12 @@ class EffectsManager:
                 and not fx.channel.is_visible
                 and not fx.portal.is_visible
                 and not fx.energy_string.is_visible
+                and fx.shield_grace <= 0.0
+                and fx.ward_grace <= 0.0
+                and fx.astral_grace <= 0.0
+                and fx.channel_grace <= 0.0
+                and fx.portal_grace <= 0.0
+                and fx.string_grace <= 0.0
             ):
                 to_remove.append(hand_id)
 

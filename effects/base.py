@@ -6,12 +6,24 @@ import cv2
 import numpy as np
 
 
-class FadeController:
-    """Smooth linear/eased fade-in and fade-out controller in [0.0, 1.0]."""
+def smoothstep(x: float) -> float:
+    """Smoothstep easing: 3x² - 2x³ for 0 ≤ x ≤ 1."""
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
 
-    def __init__(self, fade_in_speed: float = 4.0, fade_out_speed: float = 2.8) -> None:
+
+class FadeController:
+    """Smooth fade-in and fade-out controller with smoothstep easing in [0.0, 1.0]."""
+
+    def __init__(
+        self,
+        fade_in_speed: float = 4.0,
+        fade_out_speed: float = 2.8,
+        use_smoothstep: bool = True,
+    ) -> None:
         self.fade_in_speed = fade_in_speed
         self.fade_out_speed = fade_out_speed
+        self.use_smoothstep = use_smoothstep
         self.active = False
         self.alpha = 0.0
 
@@ -24,9 +36,19 @@ class FadeController:
     def update(self, dt: float) -> float:
         dt = max(0.0, float(dt))
         if self.active:
-            self.alpha = min(1.0, self.alpha + self.fade_in_speed * dt)
+            # Linear progress, then apply smoothstep easing
+            raw_alpha = min(1.0, self.alpha + self.fade_in_speed * dt)
+            if self.use_smoothstep:
+                self.alpha = smoothstep(raw_alpha)
+            else:
+                self.alpha = raw_alpha
         else:
-            self.alpha = max(0.0, self.alpha - self.fade_out_speed * dt)
+            # Linear progress, then apply smoothstep easing
+            raw_alpha = max(0.0, self.alpha - self.fade_out_speed * dt)
+            if self.use_smoothstep:
+                self.alpha = smoothstep(raw_alpha)
+            else:
+                self.alpha = raw_alpha
         return self.alpha
 
     @property

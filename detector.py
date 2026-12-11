@@ -1,4 +1,4 @@
-"""Hand keypoint detector with EMA smoothing and palm geometry helpers."""
+"""Hand keypoint detector with One Euro Filter smoothing and palm geometry helpers."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 from ultralytics import YOLO
+
+from filters import OneEuroFilterTrack, OneEuroFilterConfig
 
 # Ultralytics 21-keypoint hand indices
 WRIST_IDX = 0
@@ -72,37 +74,49 @@ def apply_ema(
 
 @dataclass
 class _HandTrack:
+    """Internal tracking state for a single hand using One Euro Filter."""
     hand_id: int
-    smoothed_keypoints: np.ndarray
+    filter: OneEuroFilterTrack
     palm_center: tuple[float, float]
     palm_size: float
     missed_frames: int = 0
 
 
 class HandDetector:
-    """YOLO11n-pose hand detector with single-load weights, multi-hand tracking, and EMA."""
+    """YOLO11n-pose hand detector with single-load weights, multi-hand tracking, and One Euro Filter."""
 
     def __init__(
         self,
         model_path: str | Path = "best.pt",
         conf: float = 0.35,
-        ema_alpha: float = 0.45,
+        ema_alpha: float = 0.45,  # Kept for backward compatibility; ignored when using One Euro Filter
         max_det: int = 2,
         max_missed_frames: int = 5,
         imgsz: int = 416,
         device: Optional[str | int] = None,
         _model: Any = None,
+        # One Euro Filter parameters
+        oef_min_cutoff: float = 1.0,
+        oef_beta: float = 0.01,
+        oef_d_cutoff: float = 1.0,
     ) -> None:
         if not 0.0 < ema_alpha <= 1.0:
             raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha}")
 
         self.conf = conf
-        self.ema_alpha = ema_alpha
+        self.ema_alpha = ema_alpha  # Kept for backward compatibility
         self.max_det = max_det
         self.max_missed_frames = max_missed_frames
         self.imgsz = imgsz
         self.device = device
         self.model_path = Path(model_path)
+
+        # One Euro Filter configuration
+        self._oef_config = OneEuroFilterConfig(
+            min_cutoff=oef_min_cutoff,
+            beta=oef_beta,
+            d_cutoff=oef_d_cutoff,
+        )
 
         if _model is not None:
             self.model = _model
@@ -119,7 +133,7 @@ class HandDetector:
         self._next_hand_id = 0
 
     def reset(self) -> None:
-        """Clear all EMA tracking state."""
+        """Clear all tracking state."""
         self._tracks.clear()
         self._next_hand_id = 0
 
@@ -133,8 +147,9 @@ class HandDetector:
                 Optional[np.ndarray],
             ]
         ],
+        timestamp_sec: Optional[float] = None,
     ) -> list[HandDetection]:
-        """Match detected hands to active tracks, apply EMA smoothing, and expire stale tracks."""
+        """Match detected hands to active tracks, apply One Euro Filter smoothing, and expire stale tracks."""
         if not raw_hands:
             for track in self._tracks.values():
                 track.missed_frames += 1
@@ -197,18 +212,27 @@ class HandDetector:
             if c_idx in candidate_to_track:
                 t_id = candidate_to_track[c_idx]
                 track = self._tracks[t_id]
-                smoothed = apply_ema(track.smoothed_keypoints, raw_pts, self.ema_alpha)
-                track.smoothed_keypoints = smoothed
+                # Use One Euro Filter for smoothing
+                smoothed = track.filter.update(raw_pts, timestamp_sec)
                 track.palm_center = compute_palm_center(smoothed)
                 track.palm_size = compute_palm_size(smoothed)
                 track.missed_frames = 0
             else:
                 t_id = self._next_hand_id
                 self._next_hand_id += 1
-                smoothed = raw_pts.copy()
+                # Create new One Euro Filter track
+                oef_track = OneEuroFilterTrack(
+                    hand_id=t_id,
+                    num_keypoints=21,
+                    freq=30.0,
+                    min_cutoff=self._oef_config.min_cutoff,
+                    beta=self._oef_config.beta,
+                    d_cutoff=self._oef_config.d_cutoff,
+                )
+                smoothed = oef_track.update(raw_pts, timestamp_sec)
                 track = _HandTrack(
                     hand_id=t_id,
-                    smoothed_keypoints=smoothed,
+                    filter=oef_track,
                     palm_center=compute_palm_center(smoothed),
                     palm_size=compute_palm_size(smoothed),
                     missed_frames=0,
@@ -239,14 +263,14 @@ class HandDetector:
         for t_id in expired:
             del self._tracks[t_id]
 
-    def process_results(self, results: Any) -> list[HandDetection]:
+    def process_results(self, results: Any, timestamp_sec: Optional[float] = None) -> list[HandDetection]:
         """Extract raw keypoints from Ultralytics Results and update smoothed tracks."""
         if not results:
-            return self._associate_tracks([])
+            return self._associate_tracks([], timestamp_sec)
 
         res = results[0]
         if res.keypoints is None or res.keypoints.xy is None or len(res.keypoints.xy) == 0:
-            return self._associate_tracks([])
+            return self._associate_tracks([], timestamp_sec)
 
         kpts_xy = res.keypoints.xy.cpu().numpy()
         kpts_conf = (
@@ -294,12 +318,12 @@ class HandDetector:
             )
             raw_hands.append((pts, conf_val, bbox_val, kpt_conf_val))
 
-        return self._associate_tracks(raw_hands)
+        return self._associate_tracks(raw_hands, timestamp_sec)
 
-    def detect(self, frame: np.ndarray) -> list[HandDetection]:
+    def detect(self, frame: np.ndarray, timestamp_sec: Optional[float] = None) -> list[HandDetection]:
         """Run inference on a BGR frame and return smoothed HandDetection instances."""
         if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
-            return self._associate_tracks([])
+            return self._associate_tracks([], timestamp_sec)
 
         predict_kwargs: dict[str, Any] = {
             "conf": self.conf,
@@ -311,25 +335,37 @@ class HandDetector:
             predict_kwargs["device"] = self.device
 
         results = self.model.predict(frame, **predict_kwargs)
-        return self.process_results(results)
+        return self.process_results(results, timestamp_sec)
 
 
 DETECTOR_BACKENDS: tuple[str, ...] = ("yolo", "mediapipe")
 
 
 def create_detector(
-    backend: str = "yolo",
+    backend: str = "mediapipe",  # Changed default from "yolo" to "mediapipe"
     model_path: Optional[str | Path] = None,
     conf: float = 0.35,
-    ema_alpha: float = 0.58,
+    ema_alpha: float = 0.58,  # Kept for backward compatibility
     max_det: int = 2,
     running_mode: str = "IMAGE",
+    # One Euro Filter parameters
+    oef_min_cutoff: float = 1.0,
+    oef_beta: float = 0.01,
+    oef_d_cutoff: float = 1.0,
 ) -> Any:
     """Instantiate either the YOLO ('yolo') or MediaPipe ('mediapipe') hand detector."""
     key = backend.lower().strip()
     if key == "yolo":
         weights = Path("best.pt") if model_path is None else Path(model_path)
-        return HandDetector(model_path=weights, conf=conf, ema_alpha=ema_alpha, max_det=max_det)
+        return HandDetector(
+            model_path=weights,
+            conf=conf,
+            ema_alpha=ema_alpha,
+            max_det=max_det,
+            oef_min_cutoff=oef_min_cutoff,
+            oef_beta=oef_beta,
+            oef_d_cutoff=oef_d_cutoff,
+        )
     if key == "mediapipe":
         from mediapipe_detector import DEFAULT_TASK_PATH, MediaPipeHandDetector
 
@@ -341,5 +377,8 @@ def create_detector(
             ema_alpha=ema_alpha,
             max_det=max_det,
             running_mode=running_mode,
+            oef_min_cutoff=oef_min_cutoff,
+            oef_beta=oef_beta,
+            oef_d_cutoff=oef_d_cutoff,
         )
     raise ValueError(f"Unknown detector backend '{backend}'. Choose from {DETECTOR_BACKENDS}.")

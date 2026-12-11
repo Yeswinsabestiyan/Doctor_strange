@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import math
+import queue
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -164,6 +166,89 @@ class AppUIState:
                 self.sticky_reset_reason = ""
 
 
+class ThreadedWebcamCapture:
+    """Threaded webcam capture with minimal latency (CAP_PROP_BUFFERSIZE=1)."""
+
+    def __init__(
+        self,
+        camera_index: int = 0,
+        width: int = 640,
+        height: int = 480,
+        fps: int = 30,
+        fourcc: str = "MJPG",
+        buffer_size: int = 1,
+    ) -> None:
+        self.camera_index = camera_index
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.fourcc = fourcc
+        self.buffer_size = buffer_size
+
+        self._cap: Optional[cv2.VideoCapture] = None
+        self._frame_queue: queue.Queue = queue.Queue(maxsize=2)
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._opened = False
+
+    def start(self) -> bool:
+        """Open camera and start capture thread."""
+        self._cap = cv2.VideoCapture(self.camera_index)
+        if not self._cap.isOpened():
+            print(f"ERROR: Could not open webcam (index={self.camera_index}).")
+            return False
+
+        # Configure camera for low latency
+        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        self._cap.set(cv2.CAP_PROP_FPS, self.fps)
+        self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc))
+        # Critical: set buffer size to 1 to minimize latency
+        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, self.buffer_size)
+
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self._thread.start()
+        self._opened = True
+        return True
+
+    def _capture_loop(self) -> None:
+        """Background thread: continuously read frames and keep only the latest."""
+        while not self._stop_event.is_set():
+            ret, frame = self._cap.read()
+            if not ret:
+                continue
+            # Discard old frames, keep only the latest
+            try:
+                self._frame_queue.put_nowait(frame)
+            except queue.Full:
+                try:
+                    self._frame_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                self._frame_queue.put_nowait(frame)
+
+    def read(self) -> tuple[bool, Optional[np.ndarray]]:
+        """Get the latest frame (non-blocking if queue empty)."""
+        try:
+            frame = self._frame_queue.get_nowait()
+            return True, frame
+        except queue.Empty:
+            return False, None
+
+    def stop(self) -> None:
+        """Stop capture thread and release camera."""
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self._cap is not None:
+            self._cap.release()
+        self._opened = False
+
+    def is_opened(self) -> bool:
+        return self._opened
+
+
 def _draw_dashed_circle(
     frame: np.ndarray,
     center: tuple[float, float],
@@ -228,12 +313,13 @@ def process_frame(
     mirror: bool = True,
     show_debug: bool = False,
     show_effects: bool = True,
-    timestamp: Optional[float] = None,
+    timestamp_sec: Optional[float] = None,
+    timestamp_ms: Optional[int] = None,
 ) -> tuple[np.ndarray, list[HandDetection], list[HandGestureState]]:
     """Run one full pipeline step: mirror -> detect/smooth -> gestures -> effects."""
     working = cv2.flip(frame, 1) if mirror else frame.copy()
-    detections = detector.detect(working)
-    hand_states, events = recognizer.update(detections, timestamp=timestamp)
+    detections = detector.detect(working, timestamp_sec=timestamp_sec)
+    hand_states, events = recognizer.update(detections, timestamp=timestamp_sec)
 
     if show_effects:
         effects.update(dt=dt, hand_states=hand_states, events=events)
@@ -649,14 +735,14 @@ def run_app(
     camera_index: int = 0,
     conf: float = 0.35,
     debounce_frames: int = 4,
-    ema_alpha: float = 0.58,
+    ema_alpha: float = 0.58,  # Kept for backward compatibility
     sensitivity: str = "balanced",
     show_debug: bool = False,
     show_effects: bool = True,
     show_splash: bool = True,
     show_test_panel: bool = False,
     calibrated_model_path: Optional[str | Path] = None,
-    backend: str = "yolo",
+    backend: str = "mediapipe",  # Changed default from "yolo" to "mediapipe"
 ) -> bool:
     """Launch webcam loop for Doctor Strange Hand Gesture Magic. Press 'q' to exit."""
     backend_key = backend.lower().strip()
@@ -701,13 +787,18 @@ def run_app(
     effects = EffectsManager()
     calibrator = HandCalibrator()
 
-    cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        print(f"ERROR: Could not open webcam (index={camera_index}).")
+    # Use threaded webcam capture for low latency
+    cap = ThreadedWebcamCapture(
+        camera_index=camera_index,
+        width=640,
+        height=480,
+        fps=30,
+        fourcc="MJPG",
+        buffer_size=1,
+    )
+    if not cap.start():
         return False
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     print("Doctor Strange Hand Magic active. Press 'q' to quit.")
 
     prev_time = time.perf_counter()
@@ -716,9 +807,10 @@ def run_app(
     try:
         while True:
             ret, frame = cap.read()
-            if not ret:
-                print("ERROR: Failed to capture webcam frame.")
-                break
+            if not ret or frame is None:
+                # Wait briefly for frame
+                time.sleep(0.001)
+                continue
 
             now = time.perf_counter()
             dt = min(max(now - prev_time, 1e-4), 0.1)
@@ -726,6 +818,10 @@ def run_app(
             inst_fps = 1.0 / dt
             fps_ema = inst_fps if fps_ema == 0.0 else (0.15 * inst_fps + 0.85 * fps_ema)
             ui.tick(dt)
+
+            # Timestamps for detectors
+            timestamp_sec = now  # For One Euro Filter
+            timestamp_ms = int(now * 1000)  # For MediaPipe VIDEO mode
 
             output, detections, hand_states = process_frame(
                 frame=frame,
@@ -736,7 +832,8 @@ def run_app(
                 mirror=True,
                 show_debug=ui.show_debug,
                 show_effects=ui.show_effects,
-                timestamp=now,
+                timestamp_sec=timestamp_sec,
+                timestamp_ms=timestamp_ms,
             )
 
             if calibrator.update(detections) and calibrator.calibrated:
@@ -774,7 +871,7 @@ def run_app(
             if key != 255 and not handle_keypress(key, ui, recognizer, calibrator, effects):
                 break
     finally:
-        cap.release()
+        cap.stop()
         cv2.destroyAllWindows()
         if hasattr(detector, "close"):
             detector.close()
@@ -793,15 +890,15 @@ def main() -> None:
     )
     parser.add_argument(
         "--backend",
-        default="yolo",
+        default="mediapipe",  # Changed default from "yolo" to "mediapipe"
         choices=DETECTOR_BACKENDS,
-        help="Hand landmark detector backend (default: yolo)",
+        help="Hand landmark detector backend (default: mediapipe)",
     )
     parser.add_argument("--model", default=None, help="Path to detector weights/task model")
     parser.add_argument("--camera", type=int, default=0, help="Webcam index (default: 0)")
     parser.add_argument("--conf", type=float, default=0.35, help="Detection confidence threshold")
     parser.add_argument("--debounce", type=int, default=4, help="Gesture debounce frames (3-5)")
-    parser.add_argument("--ema", type=float, default=0.58, help="EMA smoothing factor (0-1]")
+    parser.add_argument("--ema", type=float, default=0.58, help="EMA smoothing factor (0-1] (legacy)")
     parser.add_argument(
         "--sensitivity",
         default="balanced",

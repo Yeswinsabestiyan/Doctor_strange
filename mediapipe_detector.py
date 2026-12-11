@@ -12,10 +12,10 @@ import numpy as np
 
 from detector import (
     HandDetection,
-    apply_ema,
     compute_palm_center,
     compute_palm_size,
 )
+from filters import OneEuroFilterTrack, OneEuroFilterConfig
 
 # Standard 21-landmark hand skeleton connections (MediaPipe hand landmarks)
 HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
@@ -65,9 +65,9 @@ class HandWorldLandmarks:
 
 @dataclass
 class _MPHandTrack:
+    """Internal tracking state for a single hand using One Euro Filter."""
     hand_id: int
-    smoothed_keypoints: np.ndarray
-    raw_keypoints: np.ndarray
+    filter: OneEuroFilterTrack
     palm_center: tuple[float, float]
     palm_size: float
     missed_frames: int = 0
@@ -78,28 +78,40 @@ class _MPHandTrack:
 
 
 class MediaPipeHandDetector:
-    """MediaPipe Tasks HandLandmarker backend with 2-hand tracking, handedness, and EMA."""
+    """MediaPipe Tasks HandLandmarker backend with 2-hand tracking, handedness, and One Euro Filter."""
 
     def __init__(
         self,
         model_path: str | Path = DEFAULT_TASK_PATH,
         conf: float = 0.5,
-        ema_alpha: float = 0.58,
+        ema_alpha: float = 0.58,  # Kept for backward compatibility; ignored when using One Euro Filter
         max_det: int = 2,
         max_missed_frames: int = 5,
         running_mode: str = "IMAGE",
         _landmarker: Any = None,
+        # One Euro Filter parameters
+        oef_min_cutoff: float = 1.0,
+        oef_beta: float = 0.01,
+        oef_d_cutoff: float = 1.0,
     ) -> None:
         if not 0.0 < ema_alpha <= 1.0:
             raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha}")
 
         self.conf = conf
-        self.ema_alpha = ema_alpha
+        self.ema_alpha = ema_alpha  # Kept for backward compatibility
         self.max_det = max_det
         self.max_missed_frames = max_missed_frames
         self.running_mode = running_mode.upper()
         self.model_path = Path(model_path)
         self._last_timestamp_ms = -1
+        self._last_timestamp_sec = -1.0  # For One Euro Filter timing (seconds)
+
+        # One Euro Filter configuration
+        self._oef_config = OneEuroFilterConfig(
+            min_cutoff=oef_min_cutoff,
+            beta=oef_beta,
+            d_cutoff=oef_d_cutoff,
+        )
 
         if _landmarker is not None:
             self._landmarker = _landmarker
@@ -134,10 +146,11 @@ class MediaPipeHandDetector:
             self._landmarker.close()
 
     def reset(self) -> None:
-        """Clear all EMA tracking state."""
+        """Clear all tracking state."""
         self._tracks.clear()
         self._next_hand_id = 0
         self._last_timestamp_ms = -1
+        self._last_timestamp_sec = -1.0
 
     def _associate_tracks(
         self,
@@ -152,6 +165,7 @@ class MediaPipeHandDetector:
                 Optional[HandWorldLandmarks],
             ]
         ],
+        timestamp_sec: Optional[float] = None,
     ) -> list[HandDetection]:
         if not raw_hands:
             for track in self._tracks.values():
@@ -218,9 +232,8 @@ class MediaPipeHandDetector:
             if c_idx in candidate_to_track:
                 t_id = candidate_to_track[c_idx]
                 track = self._tracks[t_id]
-                smoothed = apply_ema(track.smoothed_keypoints, raw_pts, self.ema_alpha)
-                track.smoothed_keypoints = smoothed
-                track.raw_keypoints = raw_pts.copy()
+                # Use One Euro Filter for smoothing
+                smoothed = track.filter.update(raw_pts, timestamp_sec)
                 track.palm_center = compute_palm_center(smoothed)
                 track.palm_size = compute_palm_size(smoothed)
                 track.missed_frames = 0
@@ -231,11 +244,19 @@ class MediaPipeHandDetector:
             else:
                 t_id = self._next_hand_id
                 self._next_hand_id += 1
-                smoothed = raw_pts.copy()
+                # Create new One Euro Filter track
+                oef_track = OneEuroFilterTrack(
+                    hand_id=t_id,
+                    num_keypoints=21,
+                    freq=30.0,
+                    min_cutoff=self._oef_config.min_cutoff,
+                    beta=self._oef_config.beta,
+                    d_cutoff=self._oef_config.d_cutoff,
+                )
+                smoothed = oef_track.update(raw_pts, timestamp_sec)
                 track = _MPHandTrack(
                     hand_id=t_id,
-                    smoothed_keypoints=smoothed,
-                    raw_keypoints=raw_pts.copy(),
+                    filter=oef_track,
                     palm_center=compute_palm_center(smoothed),
                     palm_size=compute_palm_size(smoothed),
                     missed_frames=0,
@@ -385,11 +406,14 @@ class MediaPipeHandDetector:
         else:
             mp_image = rgb
 
+        # Compute timestamp in seconds for One Euro Filter
+        timestamp_sec = None
         if self.running_mode == "VIDEO" and hasattr(self._landmarker, "detect_for_video"):
             ts = int(timestamp_ms) if timestamp_ms is not None else max(0, self._last_timestamp_ms + 33)
             if ts <= self._last_timestamp_ms:
                 ts = self._last_timestamp_ms + 1
             self._last_timestamp_ms = ts
+            timestamp_sec = ts / 1000.0
             result = self._landmarker.detect_for_video(mp_image, ts)
         else:
             result = self._landmarker.detect(mp_image)
