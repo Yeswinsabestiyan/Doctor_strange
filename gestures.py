@@ -68,7 +68,8 @@ SENSITIVITY_LEVELS: tuple[str, ...] = ("strict", "balanced", "forgiving")
 
 
 # Time-based debounce configuration (seconds)
-DEBOUNCE_TIME_SEC = 0.18  # ~6 frames at 30fps, replaces debounce_frames
+DEBOUNCE_TIME_SEC = 0.08  # ~80-100ms entry debounce
+EXIT_DEBOUNCE_TIME_SEC = 0.25  # ~250ms exit debounce (asymmetric stability)
 
 
 @dataclass
@@ -647,6 +648,7 @@ class _HandSpellState:
     """Per-hand spell tracking state for time-based debounce and score smoothing."""
     candidate: MysticSpell = MysticSpell.NONE
     candidate_since: float = 0.0
+    candidate_frames: int = 0
     confirmed: MysticSpell = MysticSpell.NONE
     ema_scores: dict[MysticSpell, float] = field(default_factory=dict)
 
@@ -655,6 +657,7 @@ class _HandSpellState:
 class _DebounceTrack:
     candidate: GestureType = GestureType.NONE
     candidate_since: float = 0.0
+    candidate_frames: int = 0
     confirmed: GestureType = GestureType.NONE
     missing_frames: int = 0
     last_palm_center: tuple[float, float] = (0.0, 0.0)
@@ -677,12 +680,18 @@ class GestureRecognizer:
         circle_config: Optional[CircleConfig] = None,
         pose_classifier: Optional[MysticPoseClassifier] = None,
         debounce_time_sec: float = DEBOUNCE_TIME_SEC,
-        score_ema_alpha: float = 0.35,
+        entry_time_sec: Optional[float] = None,
+        exit_time_sec: float = EXIT_DEBOUNCE_TIME_SEC,
+        maintain_confidence_factor: float = 0.72,
+        score_ema_alpha: float = 0.50,
     ) -> None:
         if not 3 <= debounce_frames <= 5:
             raise ValueError(f"debounce_frames should be between 3 and 5, got {debounce_frames}")
         self.debounce_frames = debounce_frames
-        self.debounce_time_sec = debounce_time_sec
+        self.entry_time_sec = float(debounce_time_sec if entry_time_sec is None else entry_time_sec)
+        self.debounce_time_sec = self.entry_time_sec
+        self.exit_time_sec = float(exit_time_sec)
+        self.maintain_confidence_factor = float(maintain_confidence_factor)
         self.score_ema_alpha = score_ema_alpha
         self.pinch_threshold = pinch_threshold
         self.missing_reset_frames = missing_reset_frames
@@ -834,34 +843,97 @@ class GestureRecognizer:
 
         return events
 
+    def _select_smoothed_spell(
+        self,
+        raw_spell: MysticSpell,
+        spell_state: _HandSpellState,
+    ) -> MysticSpell:
+        """Select candidate spell from EMA-smoothed scores with hysteresis."""
+        if raw_spell == MysticSpell.FIST:
+            return MysticSpell.FIST
+        if raw_spell == MysticSpell.MIRROR_DIMENSION:
+            return MysticSpell.MIRROR_DIMENSION
+
+        min_conf = self.pose_classifier.min_confidence
+        min_margin = self.pose_classifier.min_margin
+        maintain_thresh = min_conf * self.maintain_confidence_factor
+
+        ranked = sorted(spell_state.ema_scores.items(), key=lambda kv: kv[1], reverse=True)
+        top_spell, top_score = ranked[0] if ranked else (MysticSpell.NONE, 0.0)
+        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+
+        # Lower threshold to maintain an already confirmed active spell
+        if spell_state.confirmed not in (MysticSpell.NONE, MysticSpell.FIST):
+            cur_score = spell_state.ema_scores.get(spell_state.confirmed, 0.0)
+            if cur_score >= maintain_thresh:
+                if top_spell != spell_state.confirmed and top_score >= min_conf and (top_score - cur_score) >= min_margin:
+                    return top_spell
+                return spell_state.confirmed
+
+        if top_score < min_conf:
+            return MysticSpell.NONE
+        if (top_score - second_score) < min_margin and second_score >= min_conf:
+            return MysticSpell.NONE
+        return top_spell
+
     def _update_spell_state(
         self,
         track: _DebounceTrack,
         raw_spell: MysticSpell,
         scores: dict[MysticSpell, float],
         now: float,
+        explicit_timestamp: bool = True,
     ) -> list[GestureEvent]:
-        """Update per-hand spell state with time-based debounce and EMA score smoothing."""
+        """Update per-hand spell state with asymmetric time-based debounce and smoothed-score selection."""
         events: list[GestureEvent] = []
         spell_state = track.spell_state
 
-        # EMA smooth the raw scores
+        # EMA smooth the raw scores (initialize at 0.0 so single-frame spikes are damped)
         for sp in SIX_SPELLS:
             raw = scores.get(sp, 0.0)
             prev_ema = spell_state.ema_scores.get(sp, 0.0)
-            ema = self.score_ema_alpha * raw + (1.0 - self.score_ema_alpha) * prev_ema
-            spell_state.ema_scores[sp] = ema
+            spell_state.ema_scores[sp] = self.score_ema_alpha * raw + (1.0 - self.score_ema_alpha) * prev_ema
 
-        # Time-based debounce for spell confirmation
-        if raw_spell == spell_state.candidate:
-            # Same candidate - check if enough time has passed
-            if now - spell_state.candidate_since >= self.debounce_time_sec:
-                if raw_spell != spell_state.confirmed:
-                    # Spell transition
+        # FIST is immediate (does not emit a spell SPELL_START; GestureEventType.FIST handles effects)
+        if raw_spell == MysticSpell.FIST:
+            if spell_state.confirmed != MysticSpell.FIST:
+                if spell_state.confirmed not in (MysticSpell.NONE, MysticSpell.FIST):
+                    events.append(
+                        GestureEvent(
+                            hand_id=0,
+                            event_type=GestureEventType.SPELL_END,
+                            gesture=GestureType.NONE,
+                            palm_center=track.last_palm_center,
+                            palm_size=track.last_palm_size,
+                            pinch_point=track.last_pinch_point,
+                            index_tip=track.last_index_tip,
+                            spell=spell_state.confirmed,
+                        )
+                    )
+                spell_state.confirmed = MysticSpell.FIST
+            spell_state.candidate = MysticSpell.FIST
+            spell_state.candidate_since = now
+            spell_state.candidate_frames = 1
+            return events
+
+        selected_spell = self._select_smoothed_spell(raw_spell, spell_state)
+
+        # Asymmetric debounce: faster entry (~100ms), slower exit (~250ms)
+        if selected_spell == spell_state.candidate:
+            spell_state.candidate_frames += 1
+            is_exit = (
+                spell_state.confirmed not in (MysticSpell.NONE, MysticSpell.FIST)
+                and selected_spell == MysticSpell.NONE
+            )
+            req_time = self.exit_time_sec if is_exit else self.entry_time_sec
+            time_ok = (now - spell_state.candidate_since) >= req_time
+            frames_ok = (not explicit_timestamp) and (spell_state.candidate_frames >= self.debounce_frames)
+            if time_ok or frames_ok:
+                if selected_spell != spell_state.confirmed:
                     if spell_state.confirmed not in (MysticSpell.NONE, MysticSpell.FIST):
                         events.append(
                             GestureEvent(
-                                hand_id=0,  # Will be fixed by caller
+                                hand_id=0,
                                 event_type=GestureEventType.SPELL_END,
                                 gesture=GestureType.NONE,
                                 palm_center=track.last_palm_center,
@@ -871,55 +943,24 @@ class GestureRecognizer:
                                 spell=spell_state.confirmed,
                             )
                         )
-                    if raw_spell not in (MysticSpell.NONE, MysticSpell.FIST):
+                    if selected_spell not in (MysticSpell.NONE, MysticSpell.FIST):
                         events.append(
                             GestureEvent(
-                                hand_id=0,  # Will be fixed by caller
+                                hand_id=0,
                                 event_type=GestureEventType.SPELL_START,
                                 gesture=GestureType.NONE,
                                 palm_center=track.last_palm_center,
                                 palm_size=track.last_palm_size,
                                 pinch_point=track.last_pinch_point,
                                 index_tip=track.last_index_tip,
-                                spell=raw_spell,
+                                spell=selected_spell,
                             )
                         )
-                    spell_state.confirmed = raw_spell
+                    spell_state.confirmed = selected_spell
         else:
-            # New candidate
-            spell_state.candidate = raw_spell
+            spell_state.candidate = selected_spell
             spell_state.candidate_since = now
-
-        # FIST is immediate
-        if raw_spell == MysticSpell.FIST and spell_state.confirmed != MysticSpell.FIST:
-            if spell_state.confirmed not in (MysticSpell.NONE, MysticSpell.FIST):
-                events.append(
-                    GestureEvent(
-                        hand_id=0,  # Will be fixed by caller
-                        event_type=GestureEventType.SPELL_END,
-                        gesture=GestureType.NONE,
-                        palm_center=track.last_palm_center,
-                        palm_size=track.last_palm_size,
-                        pinch_point=track.last_pinch_point,
-                        index_tip=track.last_index_tip,
-                        spell=spell_state.confirmed,
-                    )
-                )
-            events.append(
-                GestureEvent(
-                    hand_id=0,  # Will be fixed by caller
-                    event_type=GestureEventType.SPELL_START,
-                    gesture=GestureType.NONE,
-                    palm_center=track.last_palm_center,
-                    palm_size=track.last_palm_size,
-                    pinch_point=track.last_pinch_point,
-                    index_tip=track.last_index_tip,
-                    spell=MysticSpell.FIST,
-                )
-            )
-            spell_state.confirmed = MysticSpell.FIST
-            spell_state.candidate = MysticSpell.FIST
-            spell_state.candidate_since = now
+            spell_state.candidate_frames = 1
 
         return events
 
@@ -1041,16 +1082,23 @@ class GestureRecognizer:
             track.last_pinch_point = pinch_pt
             track.last_index_tip = index_tip
 
-            # Time-based gesture debounce
+            # Asymmetric time-based gesture debounce (with frame fallback when timestamp is omitted)
+            prev_confirmed = track.confirmed
+            explicit_ts = timestamp is not None
             if raw_gesture == track.candidate:
-                if now - track.candidate_since >= self.debounce_time_sec:
+                track.candidate_frames += 1
+                is_exit = prev_confirmed != GestureType.NONE and raw_gesture == GestureType.NONE
+                req_time = self.exit_time_sec if is_exit else self.entry_time_sec
+                time_ok = (now - track.candidate_since) >= req_time
+                frames_ok = (not explicit_ts) and (track.candidate_frames >= self.debounce_frames)
+                if time_ok or frames_ok:
                     if raw_gesture != track.confirmed:
                         track.confirmed = raw_gesture
             else:
                 track.candidate = raw_gesture
                 track.candidate_since = now
+                track.candidate_frames = 1
 
-            prev_confirmed = track.confirmed
             new_confirmed = track.confirmed
 
             events = self._transition_events(
@@ -1109,12 +1157,18 @@ class GestureRecognizer:
                     )
                 )
 
-            # Update per-hand spell state using per-hand pose classification
+            # Update per-hand spell state using per-hand pose classification + frame-level two-hand Mirror Dimension
             hand_pose = per_hand_pose.get(det.hand_id)
             hand_spell = hand_pose.spell if hand_pose else MysticSpell.NONE
-            hand_scores = hand_pose.scores if hand_pose else {sp: 0.0 for sp in SIX_SPELLS}
+            hand_scores = dict(hand_pose.scores) if hand_pose else {sp: 0.0 for sp in SIX_SPELLS}
+            if frame_pose.spell == MysticSpell.MIRROR_DIMENSION and len(det_list) >= 2:
+                hand_spell = MysticSpell.MIRROR_DIMENSION
+                hand_scores[MysticSpell.MIRROR_DIMENSION] = max(
+                    hand_scores.get(MysticSpell.MIRROR_DIMENSION, 0.0),
+                    frame_pose.confidence,
+                )
             spell_events = self._update_spell_state(
-                track, hand_spell, hand_scores, now
+                track, hand_spell, hand_scores, now, explicit_timestamp=(timestamp is not None)
             )
             # Fix hand_id in spell events
             for ev in spell_events:

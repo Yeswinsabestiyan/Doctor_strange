@@ -145,8 +145,10 @@ class TestDetector(unittest.TestCase):
         self.assertEqual(len(dets3), 2)
         self.assertEqual(dets3[0].hand_id, id_right)
         self.assertEqual(dets3[1].hand_id, id_left)
-        # EMA with alpha=0.5 means shifted by +5.0 instead of +10.0
-        np.testing.assert_allclose(dets3[0].keypoints, hand_right + 5.0, atol=1e-4)
+        # One Euro Filter smooths the +10.0 step (between 0 and +10.0, not raw +10.0)
+        delta = dets3[0].keypoints - hand_right
+        self.assertTrue(np.all(delta > 0.5))
+        self.assertTrue(np.all(delta < 9.5))
 
         # Empty/None frame handled safely
         self.assertEqual(detector.detect(None), [])

@@ -405,6 +405,54 @@ class TestGestures(unittest.TestCase):
         g_active, _ = classify_gesture(pose, circle_tracking_active=True)
         self.assertEqual(g_active, GestureType.POINT)
 
+    def test_one_euro_filter_untimestamped_and_timestamped(self) -> None:
+        from filters import OneEuroFilter
+
+        f_no_ts = OneEuroFilter(freq=30.0, min_cutoff=1.0, beta=0.01)
+        self.assertEqual(f_no_ts.filter(0.0), 0.0)
+        out = f_no_ts.filter(10.0)
+        self.assertGreater(out, 0.0)
+        self.assertLess(out, 10.0)
+
+        f_ts = OneEuroFilter(freq=30.0, min_cutoff=1.0, beta=0.01)
+        self.assertEqual(f_ts.filter(0.0, t=1.0), 0.0)
+        out_ts = f_ts.filter(10.0, t=1.033)
+        self.assertGreater(out_ts, 0.0)
+        self.assertLess(out_ts, 10.0)
+
+    def test_asymmetric_entry_exit_timing_and_smoothed_score_selection(self) -> None:
+        from pose_classifier import MysticPoseClassifier, MysticSpell
+        from tests.test_pose_classifier import make_mystic_pose, wrap_hand
+
+        rec = GestureRecognizer(
+            debounce_frames=3,
+            entry_time_sec=0.10,
+            exit_time_sec=0.25,
+            score_ema_alpha=0.50,
+            pose_classifier=MysticPoseClassifier(),
+        )
+        ward_hand = wrap_hand(make_mystic_pose("WARD_SEAL"))
+        empty_hand = wrap_hand(make_mystic_pose("INCORRECT_THREE_FINGERS"))
+
+        # Entry around ~100ms
+        t = 1.0
+        for _ in range(5):
+            t += 0.04
+            rec.update([ward_hand], timestamp=t)
+        self.assertEqual(rec.active_spell, MysticSpell.WARD_SEAL)
+
+        # Brief 120ms dropout (< 250ms exit_time_sec) must NOT exit active spell
+        for _ in range(3):
+            t += 0.04
+            rec.update([empty_hand], timestamp=t)
+        self.assertEqual(rec.active_spell, MysticSpell.WARD_SEAL)
+
+        # Prolonged > 250ms NONE exits active spell
+        for _ in range(8):
+            t += 0.04
+            rec.update([empty_hand], timestamp=t)
+        self.assertEqual(rec.active_spell, MysticSpell.NONE)
+
 
 if __name__ == "__main__":
     unittest.main()

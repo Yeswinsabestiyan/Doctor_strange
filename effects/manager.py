@@ -45,6 +45,7 @@ class _HandEffects:
     portal: MysticPortal = field(default_factory=MysticPortal)
     energy_string: EnergyString = field(default_factory=EnergyString)
     pinch_anchor: tuple[float, float] | None = None
+    missing_time: float = 0.0
     # Per-effect grace timers (seconds remaining)
     shield_grace: float = 0.0
     ward_grace: float = 0.0
@@ -57,11 +58,17 @@ class _HandEffects:
 class EffectsManager:
     """Manages per-hand and two-hand Doctor Strange effects with conflict resolution."""
 
-    def __init__(self, blur_ksize: tuple[int, int] = (15, 15)) -> None:
+    def __init__(
+        self,
+        blur_ksize: tuple[int, int] = (15, 15),
+        dropout_grace_sec: float = 0.20,
+    ) -> None:
         self.blur_ksize = blur_ksize
+        self.dropout_grace_sec = max(0.0, float(dropout_grace_sec))
         self.particles = ParticleManager()
         self._hand_effects: dict[int, _HandEffects] = {}
         self.mirror_dimension = MirrorDimensionEffect()
+        self._mirror_missing_time: float = 0.0
 
     def _get_effects(self, hand_id: int) -> _HandEffects:
         return self._hand_effects.setdefault(hand_id, _HandEffects())
@@ -206,6 +213,7 @@ class EffectsManager:
         # Check frame-level two-hand Mirror Dimension active state
         mirror_active = any(st.spell == MysticSpell.MIRROR_DIMENSION for st in state_list) and len(state_list) >= 2
         if mirror_active:
+            self._mirror_missing_time = 0.0
             s0, s1 = state_list[0], state_list[1]
             self.mirror_dimension.activate(
                 s0.palm_center,
@@ -220,7 +228,12 @@ class EffectsManager:
                 particles=self.particles,
             )
         else:
-            self.mirror_dimension.deactivate()
+            if self.mirror_dimension.fade.active:
+                self._mirror_missing_time += dt
+                if self._mirror_missing_time >= self.dropout_grace_sec:
+                    self.mirror_dimension.deactivate()
+            else:
+                self._mirror_missing_time = 0.0
             self.mirror_dimension.update(dt, particles=self.particles)
 
         pinched_hands = [
@@ -235,14 +248,10 @@ class EffectsManager:
         for hand_id, fx in self._hand_effects.items():
             st = state_by_id.get(hand_id)
             if st is None:
-                # Hand lost - start grace periods for all effects
-                self._deactivate_all_hand_spells(fx, include_portal=True)
-                self._start_grace(fx, "shield")
-                self._start_grace(fx, "ward")
-                self._start_grace(fx, "astral")
-                self._start_grace(fx, "channel")
-                self._start_grace(fx, "portal")
-                self._start_grace(fx, "string")
+                # Hand missing: retain last valid effect state during dropout grace period, then deactivate
+                fx.missing_time += dt
+                if fx.missing_time >= self.dropout_grace_sec:
+                    self._deactivate_all_hand_spells(fx, include_portal=True)
 
                 fx.shield.update(dt, particles=self.particles)
                 fx.ward.update(dt, particles=self.particles)
@@ -251,6 +260,7 @@ class EffectsManager:
                 fx.portal.update(dt, particles=self.particles)
                 fx.energy_string.update(dt, particles=self.particles)
             else:
+                fx.missing_time = 0.0
                 spell = st.spell
                 if mirror_active:
                     self._deactivate_all_hand_spells(fx)
@@ -259,34 +269,45 @@ class EffectsManager:
                     should_shield = spell == MysticSpell.ELDRITCH_SHIELD or st.confirmed_gesture == GestureType.OPEN_PALM
                     if should_shield:
                         fx.shield.activate(st.palm_center, st.palm_size)
-                    elif not self._is_in_grace(fx, "shield"):
-                        fx.shield.deactivate()
-                        self._start_grace(fx, "shield")
+                        fx.shield_grace = 0.0
+                    elif fx.shield.fade.active:
+                        if not self._is_in_grace(fx, "shield"):
+                            self._start_grace(fx, "shield")
+                        elif fx.shield_grace <= dt:
+                            fx.shield.deactivate()
 
                     should_ward = spell == MysticSpell.WARD_SEAL
                     if should_ward:
                         fx.ward.activate(st.palm_center, st.palm_size)
-                    elif not self._is_in_grace(fx, "ward"):
-                        fx.ward.deactivate()
-                        self._start_grace(fx, "ward")
+                        fx.ward_grace = 0.0
+                    elif fx.ward.fade.active:
+                        if not self._is_in_grace(fx, "ward"):
+                            self._start_grace(fx, "ward")
+                        elif fx.ward_grace <= dt:
+                            fx.ward.deactivate()
 
                     should_astral = spell == MysticSpell.ASTRAL_PROJECTION
                     if should_astral:
                         fx.astral.activate(st.palm_center, st.palm_size)
-                    elif not self._is_in_grace(fx, "astral"):
-                        fx.astral.deactivate()
-                        self._start_grace(fx, "astral")
+                        fx.astral_grace = 0.0
+                    elif fx.astral.fade.active:
+                        if not self._is_in_grace(fx, "astral"):
+                            self._start_grace(fx, "astral")
+                        elif fx.astral_grace <= dt:
+                            fx.astral.deactivate()
 
                     should_channel = spell == MysticSpell.MYSTICAL_CHANNELING
                     if should_channel:
                         fx.channel.activate(st.palm_center, st.index_tip, st.palm_size)
-                    elif not self._is_in_grace(fx, "channel"):
-                        fx.channel.deactivate()
-                        self._start_grace(fx, "channel")
+                        fx.channel_grace = 0.0
+                    elif fx.channel.fade.active:
+                        if not self._is_in_grace(fx, "channel"):
+                            self._start_grace(fx, "channel")
+                        elif fx.channel_grace <= dt:
+                            fx.channel.deactivate()
 
-                    if st.confirmed_gesture != GestureType.PINCH:
+                    if st.confirmed_gesture != GestureType.PINCH and fx.energy_string.fade.active:
                         fx.energy_string.deactivate()
-                        self._start_grace(fx, "string")
 
                 # Time-based particle spawning for POINT/SLING_RING
                 if st.confirmed_gesture == GestureType.POINT or spell == MysticSpell.SLING_RING:
@@ -328,21 +349,16 @@ class EffectsManager:
             # Tick grace timers
             self._tick_grace(fx, dt)
 
-            # Clean up hands with no active effects and no grace remaining
+            # Clean up hands with no active effects after dropout grace expires
             if (
                 st is None
+                and fx.missing_time >= self.dropout_grace_sec
                 and not fx.shield.is_visible
                 and not fx.ward.is_visible
                 and not fx.astral.is_visible
                 and not fx.channel.is_visible
                 and not fx.portal.is_visible
                 and not fx.energy_string.is_visible
-                and fx.shield_grace <= 0.0
-                and fx.ward_grace <= 0.0
-                and fx.astral_grace <= 0.0
-                and fx.channel_grace <= 0.0
-                and fx.portal_grace <= 0.0
-                and fx.string_grace <= 0.0
             ):
                 to_remove.append(hand_id)
 

@@ -47,6 +47,7 @@ class OneEuroFilter:
         self._x_prev = x0
         self._dx_prev = 0.0
         self._t_prev: Optional[float] = None
+        self._initialized = False
 
     def _alpha(self, cutoff: float) -> float:
         """Compute smoothing factor from cutoff frequency."""
@@ -56,16 +57,19 @@ class OneEuroFilter:
 
     def filter(self, x: float, t: Optional[float] = None) -> float:
         """Filter a new value, optionally with timestamp."""
-        if self._t_prev is None:
+        if not self._initialized:
             self._x_prev = x
             self._t_prev = t
+            self._initialized = True
             return x
 
-        # Compute time step
-        if t is not None and t > self._t_prev:
+        # Compute time step when monotonic timestamps are provided; otherwise keep default/last freq
+        if t is not None and self._t_prev is not None and t > self._t_prev:
             dt = t - self._t_prev
-            self.freq = 1.0 / dt if dt > 0 else self.freq
-        self._t_prev = t
+            if dt > 0:
+                self.freq = 1.0 / dt
+        if t is not None:
+            self._t_prev = t
 
         # Filter derivative
         dx = (x - self._x_prev) * self.freq
@@ -88,6 +92,7 @@ class OneEuroFilter:
         self._x_prev = x0
         self._dx_prev = 0.0
         self._t_prev = None
+        self._initialized = False
 
 
 class OneEuroFilter2D:
@@ -120,8 +125,8 @@ class OneEuroFilter2D:
 
         if not self._initialized:
             for i in range(self.num_keypoints):
-                self.filters_x[i]._x_prev = float(keypoints[i, 0])
-                self.filters_y[i]._x_prev = float(keypoints[i, 1])
+                self.filters_x[i].filter(float(keypoints[i, 0]), t)
+                self.filters_y[i].filter(float(keypoints[i, 1]), t)
             self._initialized = True
             return keypoints.copy()
 

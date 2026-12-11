@@ -2,8 +2,31 @@
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
+
+
+def smooth_lerp(current: float, target: float, speed: float, dt: float) -> float:
+    """Frame-rate-independent exponential smoothing toward target."""
+    if dt <= 0.0:
+        return current
+    t = 1.0 - math.exp(-max(0.0, speed) * dt)
+    return current + (target - current) * t
+
+
+def smooth_lerp_point(
+    current: tuple[float, float],
+    target: tuple[float, float],
+    speed: float,
+    dt: float,
+) -> tuple[float, float]:
+    """Frame-rate-independent 2D exponential smoothing toward target point."""
+    return (
+        smooth_lerp(current[0], target[0], speed, dt),
+        smooth_lerp(current[1], target[1], speed, dt),
+    )
 
 
 def smoothstep(x: float) -> float:
@@ -26,6 +49,7 @@ class FadeController:
         self.use_smoothstep = use_smoothstep
         self.active = False
         self.alpha = 0.0
+        self._progress = 0.0
 
     def activate(self) -> None:
         self.active = True
@@ -36,19 +60,10 @@ class FadeController:
     def update(self, dt: float) -> float:
         dt = max(0.0, float(dt))
         if self.active:
-            # Linear progress, then apply smoothstep easing
-            raw_alpha = min(1.0, self.alpha + self.fade_in_speed * dt)
-            if self.use_smoothstep:
-                self.alpha = smoothstep(raw_alpha)
-            else:
-                self.alpha = raw_alpha
+            self._progress = min(1.0, self._progress + self.fade_in_speed * dt)
         else:
-            # Linear progress, then apply smoothstep easing
-            raw_alpha = max(0.0, self.alpha - self.fade_out_speed * dt)
-            if self.use_smoothstep:
-                self.alpha = smoothstep(raw_alpha)
-            else:
-                self.alpha = raw_alpha
+            self._progress = max(0.0, self._progress - self.fade_out_speed * dt)
+        self.alpha = smoothstep(self._progress) if self.use_smoothstep else self._progress
         return self.alpha
 
     @property

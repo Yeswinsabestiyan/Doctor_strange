@@ -160,6 +160,75 @@ class TestMediaPipeBackend(unittest.TestCase):
         out_no_legend = vis.render(np.zeros((480, 640, 3), dtype=np.uint8), [])
         self.assertEqual(out_no_legend.shape, (480, 640, 3))
 
+    def test_mediapipe_timestamp_sec_video_mode_and_process_frame(self) -> None:
+        from effects import EffectsManager
+        from gestures import GestureRecognizer
+        from main import process_frame
+
+        fake_lm = _FakeLandmarker()
+        det = MediaPipeHandDetector(_landmarker=fake_lm, running_mode="VIDEO", ema_alpha=1.0)
+        pts = make_mystic_pose("WARD_SEAL", scale=90.0)
+        fake_lm.next_result = _FakeMPResult(
+            hand_landmarks=[_pts_to_norm_lms(pts)],
+            handedness=[[_FakeCategory("Right", 0.94)]],
+        )
+        rec = GestureRecognizer(debounce_frames=3)
+        fx = EffectsManager()
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+        # Regression: process_frame with timestamp_sec & timestamp_ms must not raise TypeError
+        out, hands, states = process_frame(
+            frame=frame,
+            detector=det,
+            recognizer=rec,
+            effects=fx,
+            dt=0.033,
+            mirror=False,
+            timestamp_sec=1.0,
+            timestamp_ms=1000,
+        )
+        self.assertEqual(out.shape, (480, 640, 3))
+        self.assertEqual(len(hands), 1)
+        self.assertEqual(len(states), 1)
+
+    def test_two_hand_crossing_and_mirror_dimension_midpoint(self) -> None:
+        from effects import EffectsManager
+        from gestures import GestureRecognizer
+
+        fake_lm = _FakeLandmarker()
+        det = MediaPipeHandDetector(_landmarker=fake_lm, ema_alpha=1.0)
+        rec = GestureRecognizer(debounce_frames=3)
+        fx = EffectsManager(dropout_grace_sec=0.20)
+
+        t = 1.0
+        # Cross two Mirror hands past each other while preserving Left/Right identity
+        for step in range(6):
+            t += 0.04
+            lx = 250.0 + step * 25.0
+            rx = 390.0 - step * 25.0
+            left_pts = make_mystic_pose("MIRROR_HAND", scale=90.0, offset=(lx, 310.0), hand_side=1.0)
+            right_pts = make_mystic_pose("MIRROR_HAND", scale=90.0, offset=(rx, 310.0), hand_side=-1.0)
+            fake_lm.next_result = _FakeMPResult(
+                hand_landmarks=[_pts_to_norm_lms(left_pts), _pts_to_norm_lms(right_pts)],
+                handedness=[[_FakeCategory("Left", 0.95)], [_FakeCategory("Right", 0.95)]],
+            )
+            hands = det.detect(np.zeros((480, 640, 3), dtype=np.uint8), timestamp_sec=t)
+            states, evs = rec.update(hands, timestamp=t)
+            fx.update(0.04, states, evs)
+
+        self.assertEqual(rec.active_spell, MysticSpell.MIRROR_DIMENSION)
+        self.assertTrue(fx.mirror_dimension.fade.active)
+        # One hand temporarily disappears -> stays active within 200ms dropout grace
+        fake_lm.next_result = _FakeMPResult(
+            hand_landmarks=[_pts_to_norm_lms(make_mystic_pose("MIRROR_HAND", scale=90.0, offset=(350.0, 310.0), hand_side=1.0))],
+            handedness=[[_FakeCategory("Left", 0.95)]],
+        )
+        t += 0.04
+        hands1 = det.detect(np.zeros((480, 640, 3), dtype=np.uint8), timestamp_sec=t)
+        states1, evs1 = rec.update(hands1, timestamp=t)
+        fx.update(0.04, states1, evs1)
+        self.assertTrue(fx.mirror_dimension.fade.active)
+
 
 if __name__ == "__main__":
     unittest.main()

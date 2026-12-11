@@ -1,17 +1,15 @@
 # Doctor Strange Hand Gesture Magic
 
-Real-time hand gesture recognition with magical spell effects using MediaPipe Hands and YOLO11n-pose.
+Real-time hand gesture recognition with Doctor Strange visual effects using MediaPipe Hand Landmarker (default) and YOLO11n-pose.
 
 ## Features
 
-- **6 Mystic Spells**: Ward Seal, Mirror Dimension, Sling Ring, Astral Projection, Eldritch Shield, Mystical Channeling
-- **Real-time Tracking**: MediaPipe Hands (default) or YOLO11n-pose backends
-- **Advanced Smoothing**: One Euro Filter for adaptive landmark smoothing
-- **Time-based Debounce**: Stable gesture recognition with 0.15s debounce
-- **Per-hand Spell State**: Independent spell tracking for left/right hands
-- **Circle Detection**: Time-based palm-normalized circle gesture for Sling Ring
-- **Visual Effects**: Particle systems, trails, and portal effects
-- **Handedness Tracking**: Stable hand identity across frames using MediaPipe handedness
+- **5 Active Mystic Spells**: Ward Seal, Mirror Dimension, Sling Ring, Astral Projection, Eldritch Shield (plus Fist to dispel)
+- **Dual Detection Backends**: MediaPipe Hand Landmarker (default) and YOLO11n-pose (`best.pt`)
+- **Adaptive Smoothing**: One Euro Filter with separate settings for classification landmarks and visual effect anchors, plus velocity-predicted tracking
+- **Asymmetric Gesture Timing**: ~80–100 ms entry debounce, ~250 ms exit debounce, and EMA-smoothed score selection
+- **Circle Detection**: Time-based palm-normalized circle gesture for Sling Ring portals
+- **Visual Effects**: Smoothstep fade-in/out, time-based particle spawning, additive Gaussian glow, and ~200 ms dropout grace period
 
 ## Installation
 
@@ -31,77 +29,72 @@ pip install -r requirements.txt
 # Run with MediaPipe backend (default)
 python main.py
 
-# Run with YOLO backend
+# Run with YOLO backend (requires best.pt)
 python main.py --backend yolo
 
 # Run with custom camera
 python main.py --camera 1
 
-# Run tracking visualization demo
-python main.py --tracking-demo
+# Run MediaPipe tracking visualization demo
+python main.py --mode tracking
+
+# Run with live 6-spell confidence panel or full 21-keypoint diagnostic view
+python main.py --test-mode
+python main.py --diagnostic
 ```
 
-## Controls
+## Controls (`magic` mode)
 
 | Key | Action |
 |-----|--------|
 | `Q` / `ESC` | Quit |
-| `C` | Start calibration |
-| `R` | Reset calibration |
-| `D` | Toggle detector backend |
-| `S` | Toggle spell effects |
-| `T` | Toggle tracking visualization |
-| `1-6` | Set sensitivity (1=strict, 3=balanced, 6=forgiving) |
+| `SPACE` / `ENTER` | Dismiss startup screen |
+| `C` | Start hand calibration |
+| `R` | Reset calibration and sensitivity |
+| `D` | Toggle debug keypoints & skeleton |
+| `E` | Toggle visual effects |
+| `T` | Toggle live spell confidence panel |
+| `H` | Toggle on-screen gesture guide |
+| `S` / `+` / `-` | Cycle circle sensitivity (`strict`, `balanced`, `forgiving`) |
 
-## Gestures & Spells
+## Active Gestures & Spells
 
-| Spell | Gesture | Description |
-|-------|---------|-------------|
-| **Ward Seal** | ☝️🤚 | Index + pinky up, middle + ring curled, thumb tucked |
-| **Mirror Dimension** | 🤏🤏 | Two hands making OK signs facing each other |
-| **Sling Ring** | ✏️⭕ | Point with index, draw circle in air |
-| **Astral Projection** | ☝️👍 | Index + middle extended, thumb up |
-| **Eldritch Shield** | 🖐️ | All fingers extended and spread |
-| **Mystical Channeling** | 🤘🤙 | Index + pinky extended, ring curled, thumb-middle loop |
-| **Dispel (Fist)** | ✊ | Make a fist to cancel all spells |
+| Spell | Description |
+|-------|-------------|
+| **Ward Seal** | Index and pinky extended upward, middle and ring curled, thumb across curled fingers |
+| **Mirror Dimension** | Two hands crossed forming circular finger loops |
+| **Sling Ring** | Index and middle extended forward together (draw a circle to open portal) |
+| **Astral Projection** | Index and middle extended forward with thumb extended upward |
+| **Eldritch Shield** | All five fingers extended and spread, palm facing camera |
+| **Dispel (Fist)** | Closed fist cancels active spells |
 
 ## Architecture
 
 ```
 doctor_strange/
-├── main.py                 # Main application entry point
-├── detector.py             # Hand detector abstraction (MediaPipe/YOLO)
-├── mediapipe_detector.py   # MediaPipe Hands implementation
-├── filters.py              # One Euro Filter for landmark smoothing
-├── gestures.py             # Gesture recognition & debouncing
-├── pose_classifier.py      # 21-keypoint pose classification
-├── test_model.py           # Model testing utilities
-├── tracking_visualizer.py  # Tracking visualization demo
-├── effects/
-│   ├── base.py             # Base effect classes & smoothstep easing
-│   ├── manager.py          # Effect manager with grace periods
-│   └── particles.py        # Particle system
-├── calibration_data/       # Calibration NPZ files (tracked in git)
+├── main.py                 # Main application entry point (--mode magic|tracking|test-model)
+├── detector.py             # HandDetector (YOLO) & create_detector factory
+├── mediapipe_detector.py   # MediaPipe HandLandmarker backend
+├── filters.py              # One Euro Filter for 1D/2D landmark smoothing
+├── gestures.py             # Gesture recognition, circle detector, asymmetric debounce
+├── pose_classifier.py      # 21-keypoint MysticPoseClassifier (5 active spells)
+├── tracking_visualizer.py  # MediaPipe tracking visualization demo
+├── calibrate_gestures.py   # Real-hand gesture recording & calibration trainer
+├── compare_detectors.py    # Paired YOLO vs MediaPipe evaluation tool
+├── test_model.py           # YOLO best.pt webcam test
+├── effects/                # Visual effects modules (base, particles, shield, portal, energy_string, spells, manager)
+├── tests/                  # Automated unit & integration tests
 ├── requirements.txt
 └── .gitignore
 ```
 
 ## Calibration
 
-Calibration data is stored in `calibration_data/*.npz` and tracked in git. Run calibration with the `C` key during operation to measure your palm size and tracking stability.
+- By default, `main.py` uses geometric 21-keypoint rules in `pose_classifier.py` and does **not** require any `.npz` calibration file for MediaPipe.
+- Pressing `C` during live operation measures your palm size and tracking stability.
+- Any `.npz` file trained on YOLO landmarks (such as `calibration_data/mystic_model.npz`) is **not** assumed compatible with MediaPipe. To train a MediaPipe-specific calibrated model, use `compare_detectors.py train-mp` on paired recordings.
+- `.pt`, `.task`, raw `.jsonl` datasets, and `.venv/` are excluded from Git via `.gitignore`.
 
-## Training Custom Models
+## Training Custom YOLO Model
 
-See `colab_train_hand_keypoints.ipynb` for training YOLO11n-pose on custom hand keypoint data (21 keypoints compatible with MediaPipe format).
-
-## Requirements
-
-- Python 3.10+
-- OpenCV 4.8+
-- MediaPipe 0.10+
-- Ultralytics 8.2+ (for YOLO backend)
-- NumPy 1.24+
-
-## License
-
-MIT License
+See `doctor_strange_hand_training.ipynb` for training YOLO11n-pose on 21 hand keypoints in Google Colab.

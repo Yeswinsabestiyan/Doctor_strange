@@ -15,7 +15,7 @@ from detector import (
     compute_palm_center,
     compute_palm_size,
 )
-from filters import OneEuroFilterTrack, OneEuroFilterConfig
+from filters import OneEuroFilter2D, OneEuroFilterTrack, OneEuroFilterConfig
 
 # Standard 21-landmark hand skeleton connections (MediaPipe hand landmarks)
 HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
@@ -75,6 +75,10 @@ class _MPHandTrack:
     handedness_score: float = 1.0
     last_world_landmarks: Optional[HandWorldLandmarks] = None
     keypoint_confs: Optional[np.ndarray] = None
+    anchor_filter: Optional[OneEuroFilter2D] = None
+    visual_palm_center: Optional[tuple[float, float]] = None
+    velocity: tuple[float, float] = (0.0, 0.0)
+    last_ts: Optional[float] = None
 
 
 class MediaPipeHandDetector:
@@ -93,6 +97,8 @@ class MediaPipeHandDetector:
         oef_min_cutoff: float = 1.0,
         oef_beta: float = 0.01,
         oef_d_cutoff: float = 1.0,
+        anchor_min_cutoff: float = 0.5,
+        anchor_beta: float = 0.004,
     ) -> None:
         if not 0.0 < ema_alpha <= 1.0:
             raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha}")
@@ -106,10 +112,15 @@ class MediaPipeHandDetector:
         self._last_timestamp_ms = -1
         self._last_timestamp_sec = -1.0  # For One Euro Filter timing (seconds)
 
-        # One Euro Filter configuration
+        # Separate One Euro Filter configurations: responsive for classification, smoother for visual anchors
         self._oef_config = OneEuroFilterConfig(
             min_cutoff=oef_min_cutoff,
             beta=oef_beta,
+            d_cutoff=oef_d_cutoff,
+        )
+        self._anchor_oef_config = OneEuroFilterConfig(
+            min_cutoff=anchor_min_cutoff,
+            beta=anchor_beta,
             d_cutoff=oef_d_cutoff,
         )
 
@@ -201,12 +212,14 @@ class MediaPipeHandDetector:
                         and track.handedness is not None
                         and c_handedness == track.handedness
                     )
-                    dist = float(
-                        np.hypot(
-                            c_center[0] - track.palm_center[0],
-                            c_center[1] - track.palm_center[1],
-                        )
+                    dt_pred = (
+                        min(0.25, max(0.0, timestamp_sec - track.last_ts))
+                        if (timestamp_sec is not None and track.last_ts is not None)
+                        else (1.0 / 30.0)
                     )
+                    pred_x = track.palm_center[0] + track.velocity[0] * dt_pred
+                    pred_y = track.palm_center[1] + track.velocity[1] * dt_pred
+                    dist = float(np.hypot(c_center[0] - pred_x, c_center[1] - pred_y))
                     max_jump = max(140.0, 2.5 * max(track.palm_size, c_size, 1.0))
                     if dist <= max_jump:
                         # Prefer same-handedness matches by reducing effective distance
@@ -223,7 +236,9 @@ class MediaPipeHandDetector:
                 matched_pairs.append((c_idx, t_id))
 
         for t_id in unmatched_tracks:
-            self._tracks[t_id].missed_frames += 1
+            tr = self._tracks[t_id]
+            tr.missed_frames += 1
+            tr.velocity = (tr.velocity[0] * 0.7, tr.velocity[1] * 0.7)
 
         candidate_to_track = dict(matched_pairs)
         detections: list[HandDetection] = []
@@ -232,10 +247,27 @@ class MediaPipeHandDetector:
             if c_idx in candidate_to_track:
                 t_id = candidate_to_track[c_idx]
                 track = self._tracks[t_id]
+                prev_center = track.palm_center
                 # Use One Euro Filter for smoothing
                 smoothed = track.filter.update(raw_pts, timestamp_sec)
-                track.palm_center = compute_palm_center(smoothed)
+                new_center = compute_palm_center(smoothed)
+                dt_v = (
+                    max(1e-3, timestamp_sec - track.last_ts)
+                    if (timestamp_sec is not None and track.last_ts is not None and timestamp_sec > track.last_ts)
+                    else (1.0 / 30.0)
+                )
+                inst_vx = (new_center[0] - prev_center[0]) / dt_v
+                inst_vy = (new_center[1] - prev_center[1]) / dt_v
+                track.velocity = (
+                    0.5 * inst_vx + 0.5 * track.velocity[0],
+                    0.5 * inst_vy + 0.5 * track.velocity[1],
+                )
+                track.palm_center = new_center
                 track.palm_size = compute_palm_size(smoothed)
+                if track.anchor_filter is not None:
+                    anchor_pts = track.anchor_filter.filter(raw_pts, timestamp_sec)
+                    track.visual_palm_center = compute_palm_center(anchor_pts)
+                track.last_ts = timestamp_sec
                 track.missed_frames = 0
                 track.handedness = handedness
                 track.handedness_score = h_score
@@ -253,7 +285,15 @@ class MediaPipeHandDetector:
                     beta=self._oef_config.beta,
                     d_cutoff=self._oef_config.d_cutoff,
                 )
+                anchor_filter = OneEuroFilter2D(
+                    num_keypoints=21,
+                    freq=30.0,
+                    min_cutoff=self._anchor_oef_config.min_cutoff,
+                    beta=self._anchor_oef_config.beta,
+                    d_cutoff=self._anchor_oef_config.d_cutoff,
+                )
                 smoothed = oef_track.update(raw_pts, timestamp_sec)
+                anchor_pts = anchor_filter.filter(raw_pts, timestamp_sec)
                 track = _MPHandTrack(
                     hand_id=t_id,
                     filter=oef_track,
@@ -264,6 +304,10 @@ class MediaPipeHandDetector:
                     handedness_score=h_score,
                     last_world_landmarks=world_lms,
                     keypoint_confs=kpt_conf,
+                    anchor_filter=anchor_filter,
+                    visual_palm_center=compute_palm_center(anchor_pts),
+                    velocity=(0.0, 0.0),
+                    last_ts=timestamp_sec,
                 )
                 self._tracks[t_id] = track
 
@@ -279,6 +323,7 @@ class MediaPipeHandDetector:
                     keypoint_confs=kpt_conf.copy() if kpt_conf is not None else None,
                     handedness=handedness,
                     handedness_score=h_score,
+                    visual_palm_center=track.visual_palm_center,
                 )
             )
 
@@ -300,12 +345,13 @@ class MediaPipeHandDetector:
         height: int,
         min_hand_conf: float = 0.4,
         min_landmark_conf: float = 0.3,
+        timestamp_sec: Optional[float] = None,
     ) -> list[HandDetection]:
         """Convert MediaPipe HandLandmarkerResult into tracked HandDetections with world landmarks."""
         hand_lms_list = getattr(result, "hand_landmarks", None) or []
         hand_world_lms_list = getattr(result, "hand_world_landmarks", None) or []
         if not hand_lms_list:
-            return self._associate_tracks([])
+            return self._associate_tracks([], timestamp_sec=timestamp_sec)
 
         handedness_list = getattr(result, "handedness", None) or []
         raw_hands = []
@@ -382,7 +428,7 @@ class MediaPipeHandDetector:
                 )
             )
 
-        return self._associate_tracks(raw_hands)
+        return self._associate_tracks(raw_hands, timestamp_sec=timestamp_sec)
 
     def detect(
         self,
@@ -390,10 +436,11 @@ class MediaPipeHandDetector:
         timestamp_ms: Optional[int] = None,
         min_hand_conf: float = 0.4,
         min_landmark_conf: float = 0.3,
+        timestamp_sec: Optional[float] = None,
     ) -> list[HandDetection]:
         """Run MediaPipe Hand Landmarker on a BGR frame and return HandDetections."""
         if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
-            return self._associate_tracks([])
+            return self._associate_tracks([], timestamp_sec=timestamp_sec)
 
         h, w = frame.shape[:2]
         rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
@@ -406,16 +453,26 @@ class MediaPipeHandDetector:
         else:
             mp_image = rgb
 
-        # Compute timestamp in seconds for One Euro Filter
-        timestamp_sec = None
+        # Compute consistent timestamps for both MediaPipe VIDEO mode (ms) and One Euro Filter (sec)
         if self.running_mode == "VIDEO" and hasattr(self._landmarker, "detect_for_video"):
-            ts = int(timestamp_ms) if timestamp_ms is not None else max(0, self._last_timestamp_ms + 33)
+            if timestamp_ms is not None:
+                ts = int(timestamp_ms)
+            elif timestamp_sec is not None:
+                ts = int(round(float(timestamp_sec) * 1000.0))
+            else:
+                ts = max(0, self._last_timestamp_ms + 33)
             if ts <= self._last_timestamp_ms:
                 ts = self._last_timestamp_ms + 1
             self._last_timestamp_ms = ts
-            timestamp_sec = ts / 1000.0
+            eff_ts_sec = float(timestamp_sec) if timestamp_sec is not None else ts / 1000.0
             result = self._landmarker.detect_for_video(mp_image, ts)
         else:
+            if timestamp_sec is not None:
+                eff_ts_sec = float(timestamp_sec)
+            elif timestamp_ms is not None:
+                eff_ts_sec = float(timestamp_ms) / 1000.0
+            else:
+                eff_ts_sec = None
             result = self._landmarker.detect(mp_image)
 
         return self.process_mp_result(
@@ -424,4 +481,5 @@ class MediaPipeHandDetector:
             height=h,
             min_hand_conf=min_hand_conf,
             min_landmark_conf=min_landmark_conf,
+            timestamp_sec=eff_ts_sec,
         )

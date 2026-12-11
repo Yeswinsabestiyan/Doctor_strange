@@ -7,22 +7,28 @@ import math
 import cv2
 import numpy as np
 
-from effects.base import FadeController, scale_bgr
+from effects.base import FadeController, scale_bgr, smooth_lerp, smooth_lerp_point
 from effects.particles import ParticleManager
 
 
 class MandalaShield:
     """Layered rotating Eldritch mandala shield centered on the open palm."""
 
-    def __init__(self) -> None:
+    def __init__(self, spawn_interval: float = 1.0 / 30.0, follow_speed: float = 18.0) -> None:
         self.fade = FadeController(fade_in_speed=4.5, fade_out_speed=3.0)
         self.center: tuple[float, float] = (320.0, 240.0)
         self.radius: float = 90.0
         self.angle: float = 0.0
+        self.spawn_interval = max(1e-3, float(spawn_interval))
+        self.follow_speed = float(follow_speed)
+        self._spawn_acc: float = 0.0
 
     def activate(self, center: tuple[float, float], palm_size: float) -> None:
-        self.center = center
-        self.radius = max(45.0, float(palm_size) * 1.50)
+        was_hidden = not self.fade.is_visible
+        target_r = max(45.0, float(palm_size) * 1.50)
+        if was_hidden:
+            self.center = center
+            self.radius = target_r
         self.fade.activate()
 
     def deactivate(self) -> None:
@@ -36,19 +42,25 @@ class MandalaShield:
         particles: ParticleManager | None = None,
     ) -> None:
         if center is not None:
-            self.center = center
+            self.center = smooth_lerp_point(self.center, center, self.follow_speed, dt)
         if palm_size is not None:
-            self.radius = max(45.0, float(palm_size) * 1.50)
+            target_r = max(45.0, float(palm_size) * 1.50)
+            self.radius = smooth_lerp(self.radius, target_r, self.follow_speed, dt)
         alpha = self.fade.update(dt)
         self.angle = (self.angle + dt * 1.8) % math.tau
         if self.fade.active and alpha > 0.20 and particles is not None:
-            particles.spawn_ring_sparks(
-                self.center,
-                self.radius,
-                count=3,
-                tangential_speed=125.0,
-                clockwise=True,
-            )
+            self._spawn_acc += max(0.0, float(dt))
+            while self._spawn_acc >= self.spawn_interval:
+                self._spawn_acc -= self.spawn_interval
+                particles.spawn_ring_sparks(
+                    self.center,
+                    self.radius,
+                    count=3,
+                    tangential_speed=125.0,
+                    clockwise=True,
+                )
+        else:
+            self._spawn_acc = 0.0
 
     @property
     def is_visible(self) -> bool:

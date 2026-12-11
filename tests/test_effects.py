@@ -256,6 +256,76 @@ class TestEffects(unittest.TestCase):
         self.assertEqual(mgr._hand_effects[0].energy_string.start, start_pinch)
         self.assertEqual(mgr._hand_effects[0].energy_string.end, pulled_pinch)
 
+    def test_fade_controller_completes_across_30_60_120_fps(self) -> None:
+        from effects.base import FadeController
+
+        for fps in (30, 60, 120):
+            fc = FadeController(fade_in_speed=4.0, fade_out_speed=2.0, use_smoothstep=True)
+            dt = 1.0 / fps
+            fc.activate()
+            for _ in range(int(round(0.25 * fps)) + 1):
+                fc.update(dt)
+            self.assertAlmostEqual(fc.alpha, 1.0, places=4)
+
+            fc.deactivate()
+            for _ in range(int(round(0.50 * fps)) + 1):
+                fc.update(dt)
+            self.assertAlmostEqual(fc.alpha, 0.0, places=4)
+
+    def test_dropout_grace_retains_then_cleans_up_and_resets_on_return(self) -> None:
+        mgr = EffectsManager(dropout_grace_sec=0.20)
+        palm = (320.0, 240.0)
+        st = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.OPEN_PALM,
+            confirmed_gesture=GestureType.OPEN_PALM,
+            palm_center=palm,
+            palm_size=90.0,
+        )
+        ev = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.PALM_OPEN,
+            gesture=GestureType.OPEN_PALM,
+            palm_center=palm,
+            palm_size=90.0,
+            pinch_point=palm,
+            index_tip=palm,
+        )
+        mgr.update(0.04, [st], [ev])
+        self.assertTrue(mgr._hand_effects[0].shield.fade.active)
+
+        # Missing for 120ms (< 200ms): shield stays active
+        for _ in range(3):
+            mgr.update(0.04, [], [])
+        self.assertTrue(mgr._hand_effects[0].shield.fade.active)
+
+        # Hand returns: missing_time resets to 0
+        mgr.update(0.04, [st], [])
+        self.assertEqual(mgr._hand_effects[0].missing_time, 0.0)
+        self.assertTrue(mgr._hand_effects[0].shield.fade.active)
+
+        # Missing for > 200ms then fade out: deactivates and cleans up
+        for _ in range(30):
+            mgr.update(0.05, [], [])
+        self.assertEqual(len(mgr._hand_effects), 0)
+
+    def test_time_based_particle_spawning_across_fps(self) -> None:
+        from effects.particles import ParticleManager
+        from effects.shield import MandalaShield
+
+        counts = {}
+        for fps in (30, 60):
+            shield = MandalaShield()
+            pm = ParticleManager()
+            shield.activate((320.0, 240.0), 90.0)
+            dt = 1.0 / fps
+            for _ in range(fps):  # 1.0 second
+                shield.update(dt, center=(320.0, 240.0), palm_size=90.0, particles=pm)
+                pm.update(dt)
+            counts[fps] = len(pm.particles)
+        # 60 FPS should not spawn 2x particles compared to 30 FPS
+        self.assertLess(abs(counts[60] - counts[30]), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

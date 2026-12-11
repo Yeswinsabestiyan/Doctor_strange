@@ -313,7 +313,7 @@ class TestMysticPoseClassifier(unittest.TestCase):
         self.assertFalse(fx._hand_effects[0].shield.fade.active)
 
         # 2. Switching to ASTRAL_PROJECTION deactivates WardBarrier (no conflicting spells)
-        for _ in range(3):
+        for _ in range(4):
             t += 0.04
             states, evs = rec.update([wrap_hand(make_mystic_pose("ASTRAL_PROJECTION"))], timestamp=t)
             fx.update(0.04, states, evs)

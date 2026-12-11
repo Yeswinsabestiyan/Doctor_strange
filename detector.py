@@ -9,7 +9,7 @@ from typing import Any, Optional, Sequence
 import numpy as np
 from ultralytics import YOLO
 
-from filters import OneEuroFilterTrack, OneEuroFilterConfig
+from filters import OneEuroFilter2D, OneEuroFilterTrack, OneEuroFilterConfig
 
 # Ultralytics 21-keypoint hand indices
 WRIST_IDX = 0
@@ -40,6 +40,7 @@ class HandDetection:
     keypoint_confs: Optional[np.ndarray] = None  # (21,) per-keypoint confidences if available
     handedness: Optional[str] = None  # e.g., 'Left' or 'Right' when backend provides it
     handedness_score: Optional[float] = None
+    visual_palm_center: Optional[tuple[float, float]] = None  # Heavier-smoothed anchor for visual effects
 
 
 def compute_palm_center(keypoints: np.ndarray) -> tuple[float, float]:
@@ -80,6 +81,10 @@ class _HandTrack:
     palm_center: tuple[float, float]
     palm_size: float
     missed_frames: int = 0
+    anchor_filter: Optional[OneEuroFilter2D] = None
+    visual_palm_center: Optional[tuple[float, float]] = None
+    velocity: tuple[float, float] = (0.0, 0.0)
+    last_ts: Optional[float] = None
 
 
 class HandDetector:
@@ -99,6 +104,8 @@ class HandDetector:
         oef_min_cutoff: float = 1.0,
         oef_beta: float = 0.01,
         oef_d_cutoff: float = 1.0,
+        anchor_min_cutoff: float = 0.5,
+        anchor_beta: float = 0.004,
     ) -> None:
         if not 0.0 < ema_alpha <= 1.0:
             raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha}")
@@ -111,10 +118,15 @@ class HandDetector:
         self.device = device
         self.model_path = Path(model_path)
 
-        # One Euro Filter configuration
+        # Separate One Euro Filter configurations: responsive for classification, smoother for visual anchors
         self._oef_config = OneEuroFilterConfig(
             min_cutoff=oef_min_cutoff,
             beta=oef_beta,
+            d_cutoff=oef_d_cutoff,
+        )
+        self._anchor_oef_config = OneEuroFilterConfig(
+            min_cutoff=anchor_min_cutoff,
+            beta=anchor_beta,
             d_cutoff=oef_d_cutoff,
         )
 
@@ -177,17 +189,19 @@ class HandDetector:
         matched_pairs: list[tuple[int, int]] = []  # (candidate_idx, track_id)
 
         if unmatched_tracks:
-            # Build all candidate-track distances and greedily assign closest valid pairs
+            # Build all candidate-track distances using velocity prediction and greedily assign closest valid pairs
             pairs = []
             for c_idx, (_, _, _, _, c_center, c_size) in enumerate(candidates):
                 for t_id in unmatched_tracks:
                     track = self._tracks[t_id]
-                    dist = float(
-                        np.hypot(
-                            c_center[0] - track.palm_center[0],
-                            c_center[1] - track.palm_center[1],
-                        )
+                    dt_pred = (
+                        min(0.25, max(0.0, timestamp_sec - track.last_ts))
+                        if (timestamp_sec is not None and track.last_ts is not None)
+                        else (1.0 / 30.0)
                     )
+                    pred_x = track.palm_center[0] + track.velocity[0] * dt_pred
+                    pred_y = track.palm_center[1] + track.velocity[1] * dt_pred
+                    dist = float(np.hypot(c_center[0] - pred_x, c_center[1] - pred_y))
                     max_jump = max(140.0, 2.5 * max(track.palm_size, c_size, 1.0))
                     if dist <= max_jump:
                         pairs.append((dist, c_idx, t_id))
@@ -201,9 +215,11 @@ class HandDetector:
                 unmatched_tracks.remove(t_id)
                 matched_pairs.append((c_idx, t_id))
 
-        # Age unmatched tracks
+        # Age unmatched tracks and decay velocity
         for t_id in unmatched_tracks:
-            self._tracks[t_id].missed_frames += 1
+            tr = self._tracks[t_id]
+            tr.missed_frames += 1
+            tr.velocity = (tr.velocity[0] * 0.7, tr.velocity[1] * 0.7)
 
         candidate_to_track = dict(matched_pairs)
         detections: list[HandDetection] = []
@@ -212,10 +228,27 @@ class HandDetector:
             if c_idx in candidate_to_track:
                 t_id = candidate_to_track[c_idx]
                 track = self._tracks[t_id]
+                prev_center = track.palm_center
                 # Use One Euro Filter for smoothing
                 smoothed = track.filter.update(raw_pts, timestamp_sec)
-                track.palm_center = compute_palm_center(smoothed)
+                new_center = compute_palm_center(smoothed)
+                dt_v = (
+                    max(1e-3, timestamp_sec - track.last_ts)
+                    if (timestamp_sec is not None and track.last_ts is not None and timestamp_sec > track.last_ts)
+                    else (1.0 / 30.0)
+                )
+                inst_vx = (new_center[0] - prev_center[0]) / dt_v
+                inst_vy = (new_center[1] - prev_center[1]) / dt_v
+                track.velocity = (
+                    0.5 * inst_vx + 0.5 * track.velocity[0],
+                    0.5 * inst_vy + 0.5 * track.velocity[1],
+                )
+                track.palm_center = new_center
                 track.palm_size = compute_palm_size(smoothed)
+                if track.anchor_filter is not None:
+                    anchor_pts = track.anchor_filter.filter(raw_pts, timestamp_sec)
+                    track.visual_palm_center = compute_palm_center(anchor_pts)
+                track.last_ts = timestamp_sec
                 track.missed_frames = 0
             else:
                 t_id = self._next_hand_id
@@ -229,13 +262,25 @@ class HandDetector:
                     beta=self._oef_config.beta,
                     d_cutoff=self._oef_config.d_cutoff,
                 )
+                anchor_filter = OneEuroFilter2D(
+                    num_keypoints=21,
+                    freq=30.0,
+                    min_cutoff=self._anchor_oef_config.min_cutoff,
+                    beta=self._anchor_oef_config.beta,
+                    d_cutoff=self._anchor_oef_config.d_cutoff,
+                )
                 smoothed = oef_track.update(raw_pts, timestamp_sec)
+                anchor_pts = anchor_filter.filter(raw_pts, timestamp_sec)
                 track = _HandTrack(
                     hand_id=t_id,
                     filter=oef_track,
                     palm_center=compute_palm_center(smoothed),
                     palm_size=compute_palm_size(smoothed),
                     missed_frames=0,
+                    anchor_filter=anchor_filter,
+                    visual_palm_center=compute_palm_center(anchor_pts),
+                    velocity=(0.0, 0.0),
+                    last_ts=timestamp_sec,
                 )
                 self._tracks[t_id] = track
 
@@ -249,6 +294,7 @@ class HandDetector:
                     palm_size=track.palm_size,
                     bbox=bbox,
                     keypoint_confs=kpt_conf.copy() if kpt_conf is not None else None,
+                    visual_palm_center=track.visual_palm_center,
                 )
             )
 

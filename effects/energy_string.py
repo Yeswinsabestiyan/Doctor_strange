@@ -15,13 +15,15 @@ from effects.particles import ParticleManager
 class EnergyString:
     """Glowing energy strand between two endpoints with animated sine wobble."""
 
-    def __init__(self, segments: int = 28) -> None:
+    def __init__(self, segments: int = 28, spawn_interval: float = 1.0 / 30.0) -> None:
         self.segments = max(8, segments)
         self.fade = FadeController(fade_in_speed=5.0, fade_out_speed=3.5)
         self.start: tuple[float, float] = (240.0, 240.0)
         self.end: tuple[float, float] = (400.0, 240.0)
         self.phase: float = 0.0
         self.amplitude: float = 14.0
+        self.spawn_interval = max(1e-3, float(spawn_interval))
+        self._spawn_acc: float = 0.0
         self._rng = random.Random(1337)
 
     def activate(
@@ -57,19 +59,24 @@ class EnergyString:
         self.phase = (self.phase + dt * 11.0) % math.tau
 
         if self.fade.active and alpha > 0.20 and particles is not None:
-            for _ in range(3):
-                t = self._rng.uniform(0.1, 0.95)
-                px = self.start[0] + (self.end[0] - self.start[0]) * t
-                py = self.start[1] + (self.end[1] - self.start[1]) * t
-                particles.spawn(
-                    x=px + self._rng.uniform(-6.0, 6.0),
-                    y=py + self._rng.uniform(-6.0, 6.0),
-                    vx=self._rng.uniform(-65.0, 65.0),
-                    vy=self._rng.uniform(-65.0, 65.0),
-                    life=self._rng.uniform(0.22, 0.42),
-                    size=self._rng.uniform(1.6, 2.8),
-                    color=(45, 190, 255),
-                )
+            self._spawn_acc += max(0.0, float(dt))
+            while self._spawn_acc >= self.spawn_interval:
+                self._spawn_acc -= self.spawn_interval
+                for _ in range(3):
+                    t = self._rng.uniform(0.1, 0.95)
+                    px = self.start[0] + (self.end[0] - self.start[0]) * t
+                    py = self.start[1] + (self.end[1] - self.start[1]) * t
+                    particles.spawn(
+                        x=px + self._rng.uniform(-6.0, 6.0),
+                        y=py + self._rng.uniform(-6.0, 6.0),
+                        vx=self._rng.uniform(-65.0, 65.0),
+                        vy=self._rng.uniform(-65.0, 65.0),
+                        life=self._rng.uniform(0.22, 0.42),
+                        size=self._rng.uniform(1.6, 2.8),
+                        color=(45, 190, 255),
+                    )
+        else:
+            self._spawn_acc = 0.0
 
     @property
     def is_visible(self) -> bool:

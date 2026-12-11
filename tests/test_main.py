@@ -24,7 +24,7 @@ from tests.test_gestures import make_pose, wrap_detection
 
 class TestMainPipeline(unittest.TestCase):
     def test_run_app_fails_cleanly_without_weights(self) -> None:
-        self.assertFalse(run_app(model_path="missing_best_weights.pt"))
+        self.assertFalse(run_app(model_path="missing_best_weights.pt", backend="yolo"))
 
     def test_end_to_end_pipeline_with_mirroring_and_effects(self) -> None:
         fake_model = _FakeModel()

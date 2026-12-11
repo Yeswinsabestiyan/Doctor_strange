@@ -7,20 +7,23 @@ import math
 import cv2
 import numpy as np
 
-from effects.base import FadeController, scale_bgr
+from effects.base import FadeController, scale_bgr, smooth_lerp, smooth_lerp_point
 from effects.particles import ParticleManager
 
 
 class MysticPortal:
     """Swirling circular portal with opening expansion, energy ripple, and orange sparks."""
 
-    def __init__(self) -> None:
+    def __init__(self, spawn_interval: float = 1.0 / 30.0, follow_speed: float = 16.0) -> None:
         self.fade = FadeController(fade_in_speed=3.5, fade_out_speed=2.4)
         self.center: tuple[float, float] = (320.0, 240.0)
         self.radius: float = 95.0
         self.phase: float = 0.0
         self.open_progress: float = 0.0
         self.ripple_progress: float = 1.0
+        self.spawn_interval = max(1e-3, float(spawn_interval))
+        self.follow_speed = float(follow_speed)
+        self._spawn_acc: float = 0.0
 
     def activate(
         self,
@@ -29,13 +32,13 @@ class MysticPortal:
         radius: float | None = None,
     ) -> None:
         was_closed = not self.fade.active and self.fade.alpha < 0.15
-        self.center = center
-        target_radius = float(radius) if radius is not None else float(palm_size) * 1.55
-        self.radius = max(55.0, target_radius)
-        self.fade.activate()
+        target_radius = max(55.0, float(radius) if radius is not None else float(palm_size) * 1.55)
         if was_closed:
+            self.center = center
+            self.radius = target_radius
             self.open_progress = 0.0
             self.ripple_progress = 0.0
+        self.fade.activate()
 
     def deactivate(self) -> None:
         self.fade.deactivate()
@@ -48,9 +51,10 @@ class MysticPortal:
         particles: ParticleManager | None = None,
     ) -> None:
         if center is not None:
-            self.center = center
+            self.center = smooth_lerp_point(self.center, center, self.follow_speed, dt)
         if palm_size is not None:
-            self.radius = max(55.0, float(palm_size) * 1.55)
+            target_r = max(55.0, float(palm_size) * 1.55)
+            self.radius = smooth_lerp(self.radius, target_r, self.follow_speed, dt)
 
         alpha = self.fade.update(dt)
         self.phase = (self.phase + dt * 4.8) % math.tau
@@ -61,15 +65,20 @@ class MysticPortal:
                 self.ripple_progress = min(1.0, self.ripple_progress + dt * 1.6)
 
         if self.fade.active and alpha > 0.12 and particles is not None:
+            self._spawn_acc += max(0.0, float(dt))
             ease = 1.0 - (1.0 - self.open_progress) ** 3
             effective_r = self.radius * (0.25 + 0.75 * ease)
-            particles.spawn_ring_sparks(
-                self.center,
-                effective_r,
-                count=7,
-                tangential_speed=210.0,
-                clockwise=True,
-            )
+            while self._spawn_acc >= self.spawn_interval:
+                self._spawn_acc -= self.spawn_interval
+                particles.spawn_ring_sparks(
+                    self.center,
+                    effective_r,
+                    count=7,
+                    tangential_speed=210.0,
+                    clockwise=True,
+                )
+        else:
+            self._spawn_acc = 0.0
 
     @property
     def is_visible(self) -> bool:

@@ -565,6 +565,12 @@ class MysticPoseClassifier:
             else:
                 chosen_spell, chosen_conf = top_spell, top_conf
 
+            if chosen_spell == MysticSpell.MIRROR_DIMENSION and len(detections) >= 2:
+                for hid in per_hand_results:
+                    per_hand_results[hid].spell = MysticSpell.MIRROR_DIMENSION
+                    per_hand_results[hid].confidence = chosen_conf
+                    per_hand_results[hid].scores[MysticSpell.MIRROR_DIMENSION] = chosen_conf
+
             return (
                 PoseClassificationResult(
                     spell=chosen_spell,
@@ -585,6 +591,8 @@ class MysticPoseClassifier:
 
         if mirror_pair_conf >= self.min_confidence:
             for hid in per_hand_results:
+                per_hand_results[hid].spell = MysticSpell.MIRROR_DIMENSION
+                per_hand_results[hid].confidence = mirror_pair_conf
                 per_hand_results[hid].scores[MysticSpell.MIRROR_DIMENSION] = mirror_pair_conf
             return (
                 PoseClassificationResult(

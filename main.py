@@ -190,6 +190,9 @@ class ThreadedWebcamCapture:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._opened = False
+        self._capture_failed = False
+        self.error_message: str = ""
+        self.max_failure_sec: float = 2.5
 
     def start(self) -> bool:
         """Open camera and start capture thread."""
@@ -206,6 +209,8 @@ class ThreadedWebcamCapture:
         # Critical: set buffer size to 1 to minimize latency
         self._cap.set(cv2.CAP_PROP_BUFFERSIZE, self.buffer_size)
 
+        self._capture_failed = False
+        self.error_message = ""
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
@@ -214,10 +219,24 @@ class ThreadedWebcamCapture:
 
     def _capture_loop(self) -> None:
         """Background thread: continuously read frames and keep only the latest."""
+        failure_start: Optional[float] = None
         while not self._stop_event.is_set():
+            if self._cap is None:
+                self._capture_failed = True
+                self.error_message = "Camera device handle is closed."
+                break
             ret, frame = self._cap.read()
-            if not ret:
+            if not ret or frame is None:
+                now = time.monotonic()
+                if failure_start is None:
+                    failure_start = now
+                elif now - failure_start >= self.max_failure_sec:
+                    self._capture_failed = True
+                    self.error_message = "Camera read failed repeatedly."
+                    break
+                time.sleep(0.01)
                 continue
+            failure_start = None
             # Discard old frames, keep only the latest
             try:
                 self._frame_queue.put_nowait(frame)
@@ -247,6 +266,10 @@ class ThreadedWebcamCapture:
 
     def is_opened(self) -> bool:
         return self._opened
+
+    @property
+    def has_failed(self) -> bool:
+        return self._capture_failed
 
 
 def _draw_dashed_circle(
@@ -315,11 +338,28 @@ def process_frame(
     show_effects: bool = True,
     timestamp_sec: Optional[float] = None,
     timestamp_ms: Optional[int] = None,
+    timestamp: Optional[float] = None,
 ) -> tuple[np.ndarray, list[HandDetection], list[HandGestureState]]:
     """Run one full pipeline step: mirror -> detect/smooth -> gestures -> effects."""
     working = cv2.flip(frame, 1) if mirror else frame.copy()
-    detections = detector.detect(working, timestamp_sec=timestamp_sec)
-    hand_states, events = recognizer.update(detections, timestamp=timestamp_sec)
+    eff_ts_sec = (
+        timestamp_sec
+        if timestamp_sec is not None
+        else (
+            timestamp
+            if timestamp is not None
+            else (timestamp_ms / 1000.0 if timestamp_ms is not None else None)
+        )
+    )
+    if timestamp_ms is not None and hasattr(detector, "running_mode"):
+        detections = detector.detect(
+            working,
+            timestamp_ms=timestamp_ms,
+            timestamp_sec=eff_ts_sec,
+        )
+    else:
+        detections = detector.detect(working, timestamp_sec=eff_ts_sec)
+    hand_states, events = recognizer.update(detections, timestamp=eff_ts_sec)
 
     if show_effects:
         effects.update(dt=dt, hand_states=hand_states, events=events)
@@ -678,7 +718,7 @@ def handle_keypress(
     effects: EffectsManager,
 ) -> bool:
     """Process a cv2.waitKey character code; returns False when user requests exit."""
-    if key in (ord("q"), ord("Q")):
+    if key in (ord("q"), ord("Q"), 27):
         return False
 
     if key in (32, 13):  # SPACE or ENTER dismisses startup splash
@@ -806,10 +846,15 @@ def run_app(
 
     try:
         while True:
+            if cap.has_failed:
+                print(f"ERROR: {cap.error_message or 'Camera capture failed.'}")
+                break
             ret, frame = cap.read()
             if not ret or frame is None:
-                # Wait briefly for frame
-                time.sleep(0.001)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    break
+                time.sleep(0.005)
                 continue
 
             now = time.perf_counter()

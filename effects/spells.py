@@ -15,11 +15,13 @@ from effects.particles import ParticleManager
 class WardBarrier:
     """Defensive barrier with glowing triangular rune frame for WARD SEAL."""
 
-    def __init__(self) -> None:
+    def __init__(self, spawn_interval: float = 1.0 / 30.0) -> None:
         self.fade = FadeController(fade_in_speed=4.5, fade_out_speed=3.0)
         self.center: tuple[float, float] = (320.0, 240.0)
         self.radius: float = 95.0
         self.phase: float = 0.0
+        self.spawn_interval = max(1e-3, float(spawn_interval))
+        self._spawn_acc: float = 0.0
 
     def activate(self, center: tuple[float, float], palm_size: float) -> None:
         self.center = center
@@ -47,7 +49,12 @@ class WardBarrier:
         alpha = self.fade.update(dt)
         self.phase = (self.phase + dt * 1.4) % math.tau
         if self.fade.active and alpha > 0.25 and particles is not None:
-            particles.spawn_ring_sparks(self.center, self.radius, count=2, tangential_speed=95.0)
+            self._spawn_acc += max(0.0, float(dt))
+            while self._spawn_acc >= self.spawn_interval:
+                self._spawn_acc -= self.spawn_interval
+                particles.spawn_ring_sparks(self.center, self.radius, count=2, tangential_speed=95.0)
+        else:
+            self._spawn_acc = 0.0
 
     def render(self, layer: np.ndarray) -> None:
         alpha = self.fade.alpha
@@ -93,12 +100,14 @@ class WardBarrier:
 class MirrorDimensionEffect:
     """Two-hand reality-folding prism & kaleidoscope effect for MIRROR DIMENSION SEAL."""
 
-    def __init__(self) -> None:
+    def __init__(self, spawn_interval: float = 1.0 / 30.0) -> None:
         self.fade = FadeController(fade_in_speed=4.0, fade_out_speed=2.8)
         self.center_a: tuple[float, float] = (260.0, 240.0)
         self.center_b: tuple[float, float] = (380.0, 240.0)
         self.radius: float = 110.0
         self.phase: float = 0.0
+        self.spawn_interval = max(1e-3, float(spawn_interval))
+        self._spawn_acc: float = 0.0
 
     def activate(
         self,
@@ -137,9 +146,14 @@ class MirrorDimensionEffect:
         alpha = self.fade.update(dt)
         self.phase = (self.phase + dt * 1.5) % math.tau
         if self.fade.active and alpha > 0.25 and particles is not None:
+            self._spawn_acc += max(0.0, float(dt))
             mx = 0.5 * (self.center_a[0] + self.center_b[0])
             my = 0.5 * (self.center_a[1] + self.center_b[1])
-            particles.spawn_ring_sparks((mx, my), self.radius * 0.7, count=3, tangential_speed=140.0)
+            while self._spawn_acc >= self.spawn_interval:
+                self._spawn_acc -= self.spawn_interval
+                particles.spawn_ring_sparks((mx, my), self.radius * 0.7, count=3, tangential_speed=140.0)
+        else:
+            self._spawn_acc = 0.0
 
     def render(self, layer: np.ndarray) -> None:
         alpha = self.fade.alpha
@@ -198,6 +212,8 @@ class AstralProjectionEffect:
         self.radius: float = 95.0
         self.phase: float = 0.0
         self._rng = random.Random(42)
+        self.spawn_interval = 1.0 / 30.0
+        self._spawn_acc: float = 0.0
 
     def activate(self, center: tuple[float, float], palm_size: float) -> None:
         self.center = center
@@ -225,18 +241,23 @@ class AstralProjectionEffect:
         alpha = self.fade.update(dt)
         self.phase = (self.phase + dt * 2.5) % math.tau
         if self.fade.active and alpha > 0.25 and particles is not None:
-            ang = self._rng.uniform(0.0, math.tau)
-            rr = self.radius * self._rng.uniform(0.4, 0.95)
-            particles.spawn(
-                x=self.center[0] + rr * math.cos(ang),
-                y=self.center[1] + rr * math.sin(ang),
-                vx=self._rng.uniform(-25.0, 25.0),
-                vy=-self._rng.uniform(40.0, 90.0),
-                life=0.45,
-                size=2.4,
-                color=(255, 220, 120),
-                drag=0.97,
-            )
+            self._spawn_acc += max(0.0, float(dt))
+            while self._spawn_acc >= self.spawn_interval:
+                self._spawn_acc -= self.spawn_interval
+                ang = self._rng.uniform(0.0, math.tau)
+                rr = self.radius * self._rng.uniform(0.4, 0.95)
+                particles.spawn(
+                    x=self.center[0] + rr * math.cos(ang),
+                    y=self.center[1] + rr * math.sin(ang),
+                    vx=self._rng.uniform(-25.0, 25.0),
+                    vy=-self._rng.uniform(40.0, 90.0),
+                    life=0.45,
+                    size=2.4,
+                    color=(255, 220, 120),
+                    drag=0.97,
+                )
+        else:
+            self._spawn_acc = 0.0
 
     def render(self, layer: np.ndarray) -> None:
         alpha = self.fade.alpha
@@ -305,7 +326,13 @@ class MysticalChannelingEffect:
         alpha = self.fade.update(dt)
         self.phase = (self.phase + dt * 5.0) % math.tau
         if self.fade.active and alpha > 0.20 and particles is not None:
-            particles.spawn_ring_sparks(self.tip, self.radius * 0.42, count=3, tangential_speed=160.0)
+            self._spawn_acc = getattr(self, "_spawn_acc", 0.0) + max(0.0, float(dt))
+            interval = 1.0 / 30.0
+            while self._spawn_acc >= interval:
+                self._spawn_acc -= interval
+                particles.spawn_ring_sparks(self.tip, self.radius * 0.42, count=3, tangential_speed=160.0)
+        else:
+            self._spawn_acc = 0.0
 
     def render(self, layer: np.ndarray) -> None:
         alpha = self.fade.alpha
