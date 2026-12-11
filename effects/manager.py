@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Iterable
 
 import numpy as np
 
 from effects.base import apply_additive_glow
-from effects.energy_string import EnergyString
+from effects.energy_string import (
+    STRING_CIRCLE_FADE_DURATION,
+    STRING_CIRCLE_SUPPRESS_DEG,
+    STRING_DROPOUT_GRACE,
+    STRING_HIDE_STRAIGHTNESS,
+    STRING_MIN_DISPLACEMENT_FACTOR,
+    STRING_SHOW_STRAIGHTNESS,
+    STRING_STOP_FADE_DURATION,
+    EnergyString,
+)
 from effects.particles import ParticleManager
 from effects.portal import MysticPortal
 from effects.shield import MandalaShield
@@ -45,6 +55,10 @@ class _HandEffects:
     portal: MysticPortal = field(default_factory=MysticPortal)
     energy_string: EnergyString = field(default_factory=EnergyString)
     pinch_anchor: tuple[float, float] | None = None
+    point_anchor: tuple[float, float] | None = None
+    point_last_tip: tuple[float, float] | None = None
+    point_path_len: float = 0.0
+    point_suppressed_by_circle: bool = False
     missing_time: float = 0.0
     # Per-effect grace timers (seconds remaining)
     shield_grace: float = 0.0
@@ -151,23 +165,30 @@ class EffectsManager:
             elif ev.event_type == GestureEventType.CIRCLE_COMPLETE:
                 portal_center = ev.circle_center if ev.circle_center is not None else ev.index_tip
                 fx.portal.activate(portal_center, ev.palm_size, radius=ev.circle_radius)
+                fx.point_suppressed_by_circle = True
+                fx.energy_string.fade_out(duration=STRING_CIRCLE_FADE_DURATION)
                 self.particles.spawn_ring_sparks(
                     portal_center,
                     fx.portal.radius,
                     count=14,
                     tangential_speed=220.0,
                 )
-            elif ev.event_type == GestureEventType.PINCH_START:
-                fx.pinch_anchor = ev.pinch_point
-                fx.energy_string.activate(fx.pinch_anchor, ev.pinch_point, ev.palm_size)
-            elif ev.event_type == GestureEventType.PINCH_HOLD:
-                if fx.pinch_anchor is None:
-                    fx.pinch_anchor = ev.pinch_point
-                fx.energy_string.activate(fx.pinch_anchor, ev.pinch_point, ev.palm_size)
-            elif ev.event_type == GestureEventType.PINCH_END:
-                fx.energy_string.deactivate()
-                self._start_grace(fx, "string")
-                fx.pinch_anchor = None
+            elif ev.event_type == GestureEventType.POINT_START:
+                fx.point_anchor = ev.index_tip
+                fx.point_last_tip = ev.index_tip
+                fx.point_path_len = 0.0
+                fx.point_suppressed_by_circle = False
+            elif ev.event_type == GestureEventType.POINT_END:
+                if fx.energy_string.fade.active:
+                    fx.energy_string.fade_out(
+                        duration=STRING_STOP_FADE_DURATION,
+                        particles=self.particles,
+                        end_sparks=5,
+                    )
+                fx.point_anchor = None
+                fx.point_last_tip = None
+                fx.point_path_len = 0.0
+                fx.point_suppressed_by_circle = False
             elif ev.event_type == GestureEventType.SPELL_START:
                 if ev.spell == MysticSpell.WARD_SEAL:
                     self._deactivate_all_hand_spells(fx)
@@ -236,10 +257,6 @@ class EffectsManager:
                 self._mirror_missing_time = 0.0
             self.mirror_dimension.update(dt, particles=self.particles)
 
-        pinched_hands = [
-            st for st in state_list if st.confirmed_gesture == GestureType.PINCH
-        ]
-
         # Time-based particle spawning for POINT/SLING_RING (spawn every N seconds)
         POINT_SPAWN_INTERVAL = 0.05  # 20 Hz particle spawn rate
         self._point_spawn_accumulator = getattr(self, '_point_spawn_accumulator', 0.0)
@@ -251,7 +268,13 @@ class EffectsManager:
                 # Hand missing: retain last valid effect state during dropout grace period, then deactivate
                 fx.missing_time += dt
                 if fx.missing_time >= self.dropout_grace_sec:
-                    self._deactivate_all_hand_spells(fx, include_portal=True)
+                    fx.shield.deactivate()
+                    fx.ward.deactivate()
+                    fx.astral.deactivate()
+                    fx.channel.deactivate()
+                    fx.portal.deactivate()
+                if fx.missing_time >= STRING_DROPOUT_GRACE and fx.energy_string.fade.active:
+                    fx.energy_string.fade_out(duration=STRING_STOP_FADE_DURATION)
 
                 fx.shield.update(dt, particles=self.particles)
                 fx.ward.update(dt, particles=self.particles)
@@ -306,8 +329,57 @@ class EffectsManager:
                         elif fx.channel_grace <= dt:
                             fx.channel.deactivate()
 
-                    if st.confirmed_gesture != GestureType.PINCH and fx.energy_string.fade.active:
-                        fx.energy_string.deactivate()
+                    # POINT-drag energy string with circle disambiguation
+                    if st.confirmed_gesture == GestureType.POINT:
+                        if fx.point_anchor is None:
+                            fx.point_anchor = st.index_tip
+                            fx.point_last_tip = st.index_tip
+                            fx.point_path_len = 0.0
+                            fx.point_suppressed_by_circle = False
+                        elif fx.point_last_tip is not None:
+                            fx.point_path_len += math.hypot(
+                                st.index_tip[0] - fx.point_last_tip[0],
+                                st.index_tip[1] - fx.point_last_tip[1],
+                            )
+                            fx.point_last_tip = st.index_tip
+
+                        disp = math.hypot(
+                            st.index_tip[0] - fx.point_anchor[0],
+                            st.index_tip[1] - fx.point_anchor[1],
+                        )
+                        straightness = disp / max(fx.point_path_len, disp, 1e-6)
+
+                        if st.circle_swept_deg >= STRING_CIRCLE_SUPPRESS_DEG:
+                            fx.point_suppressed_by_circle = True
+                            if fx.energy_string.fade.active:
+                                fx.energy_string.fade_out(duration=STRING_CIRCLE_FADE_DURATION)
+                        elif not fx.point_suppressed_by_circle:
+                            if not fx.energy_string.fade.active:
+                                if (
+                                    disp > STRING_MIN_DISPLACEMENT_FACTOR * st.palm_size
+                                    and straightness > STRING_SHOW_STRAIGHTNESS
+                                ):
+                                    fx.energy_string.activate(fx.point_anchor, st.index_tip, st.palm_size)
+                            else:
+                                if straightness < STRING_HIDE_STRAIGHTNESS:
+                                    fx.energy_string.fade_out(
+                                        duration=STRING_STOP_FADE_DURATION,
+                                        particles=self.particles,
+                                        end_sparks=4,
+                                    )
+                                else:
+                                    fx.energy_string.activate(fx.point_anchor, st.index_tip, st.palm_size)
+                    else:
+                        if fx.energy_string.fade.active:
+                            fx.energy_string.fade_out(
+                                duration=STRING_STOP_FADE_DURATION,
+                                particles=self.particles,
+                                end_sparks=5,
+                            )
+                        fx.point_anchor = None
+                        fx.point_last_tip = None
+                        fx.point_path_len = 0.0
+                        fx.point_suppressed_by_circle = False
 
                 # Time-based particle spawning for POINT/SLING_RING
                 if st.confirmed_gesture == GestureType.POINT or spell == MysticSpell.SLING_RING:
@@ -330,18 +402,10 @@ class EffectsManager:
                 fx.channel.update(dt, center=st.palm_center, tip=st.index_tip, palm_size=st.palm_size, particles=self.particles)
                 fx.portal.update(dt, particles=self.particles)
 
-                if not mirror_active and len(pinched_hands) >= 2 and st.confirmed_gesture == GestureType.PINCH:
-                    other = next((h for h in pinched_hands if h.hand_id != hand_id), None)
-                    start_pt = st.pinch_point
-                    end_pt = other.pinch_point if other is not None else st.palm_center
-                else:
-                    start_pt = fx.pinch_anchor if fx.pinch_anchor is not None else st.palm_center
-                    end_pt = st.pinch_point
-
                 fx.energy_string.update(
                     dt,
-                    start=start_pt,
-                    end=end_pt,
+                    start=fx.point_anchor,
+                    end=st.index_tip,
                     palm_size=st.palm_size,
                     particles=self.particles,
                 )
