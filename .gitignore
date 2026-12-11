@@ -9,7 +9,8 @@ best.pt
 runs/
 datasets/
 hand-keypoints/
-calibration_data/
+calibration_data/*
+!calibration_data/*.npz
 *.zip
 .DS_Store
 Thumbs.db
