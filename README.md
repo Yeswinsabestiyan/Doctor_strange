@@ -38,9 +38,8 @@ python main.py --camera 1
 # Run MediaPipe tracking visualization demo
 python main.py --mode tracking
 
-# Run with live 6-spell confidence panel or full 21-keypoint diagnostic view
-python main.py --test-mode
-python main.py --diagnostic
+# Run MediaPipe with live spell confidence + full 21-keypoint diagnostic view
+python main.py --backend mediapipe --diagnostic
 ```
 
 ## Controls (`magic` mode)
@@ -67,6 +66,21 @@ python main.py --diagnostic
 | **Astral Projection** | Index and middle extended forward with thumb extended upward |
 | **Eldritch Shield** | All five fingers extended and spread, palm facing camera |
 | **Dispel (Fist)** | Closed fist cancels active spells |
+
+## Mystic Energy String (Bind-to-Hand)
+
+1. **Pinch & Pull (`SUMMONING`)**: Pinch in the air and pull to stretch an Eldritch energy string from the pinch origin to your fingers.
+2. **Release (`BINDING` → `ATTACHED`)**: Release the pinch and the string flies back over `BIND_DURATION` (`0.50 s`) and coils around your wrist as a rotating bracelet with a Verlet-simulated trailing tail (`TAIL_SEGMENTS = 12`).
+3. **Purely Cosmetic**: You can still draw Sling Ring portals, summon shields, or cast two-hand Mirror Dimension while the string is attached.
+4. **Dismiss**: Make a **Fist**, cast **Ward Seal**, start a **new Pinch** (fast-dissolves the previous bracelet), or move your hand out of frame longer than `DETACH_GRACE` (`0.40 s`).
+
+Tunable constants in `effects/energy_string.py`:
+- `BIND_DURATION` (`0.50`), `ATTACH_RING_RADIUS_FACTOR` (`0.55`), `TAIL_SEGMENTS` (`12`), `TAIL_STIFFNESS` (`22.0`), `TAIL_DAMPING` (`0.86`), `DETACH_GRACE` (`0.40`), `DISSOLVE_DURATION` (`0.60`), and `STRING_COLOR_*`.
+
+Try it live with:
+```bash
+python main.py --backend mediapipe --diagnostic
+```
 
 ## Architecture
 

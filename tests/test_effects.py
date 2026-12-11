@@ -326,6 +326,131 @@ class TestEffects(unittest.TestCase):
         # 60 FPS should not spawn 2x particles compared to 30 FPS
         self.assertLess(abs(counts[60] - counts[30]), 8)
 
+    def test_energy_string_bind_to_hand_lifecycle_and_400px_pull(self) -> None:
+        from effects.energy_string import BIND_DURATION, DETACH_GRACE, DISSOLVE_DURATION, EnergyStringState
+
+        mgr = EffectsManager()
+        start_pt = (100.0, 240.0)
+        far_pt = (500.0, 240.0)  # 400 px pull must remain a string (SUMMONING)
+        wrist = (480.0, 280.0)
+
+        st_pinch = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.PINCH,
+            confirmed_gesture=GestureType.PINCH,
+            palm_center=far_pt,
+            palm_size=90.0,
+            pinch_point=start_pt,
+            index_tip=start_pt,
+            wrist_point=wrist,
+        )
+        ev_start = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.PINCH_START,
+            gesture=GestureType.PINCH,
+            palm_center=far_pt,
+            palm_size=90.0,
+            pinch_point=start_pt,
+            index_tip=start_pt,
+        )
+        mgr.update(0.03, [st_pinch], [ev_start])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.SUMMONING)
+
+        # Pull 400 px: must stay SUMMONING
+        st_hold = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.PINCH,
+            confirmed_gesture=GestureType.PINCH,
+            palm_center=far_pt,
+            palm_size=90.0,
+            pinch_point=far_pt,
+            index_tip=far_pt,
+            wrist_point=wrist,
+        )
+        ev_hold = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.PINCH_HOLD,
+            gesture=GestureType.PINCH,
+            palm_center=far_pt,
+            palm_size=90.0,
+            pinch_point=far_pt,
+            index_tip=far_pt,
+        )
+        mgr.update(0.03, [st_hold], [ev_hold])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.SUMMONING)
+
+        # Release pinch -> BINDING -> ATTACHED
+        st_none = HandGestureState(
+            hand_id=0,
+            raw_gesture=GestureType.NONE,
+            confirmed_gesture=GestureType.NONE,
+            palm_center=far_pt,
+            palm_size=90.0,
+            pinch_point=far_pt,
+            index_tip=far_pt,
+            wrist_point=wrist,
+        )
+        ev_end = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.PINCH_END,
+            gesture=GestureType.NONE,
+            palm_center=far_pt,
+            palm_size=90.0,
+            pinch_point=far_pt,
+            index_tip=far_pt,
+        )
+        mgr.update(0.03, [st_none], [ev_end])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.BINDING)
+
+        steps_bind = int(round(BIND_DURATION / 0.04)) + 2
+        for _ in range(steps_bind):
+            mgr.update(0.04, [st_none], [])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
+        self.assertTrue(mgr._hand_effects[0].energy_string.is_visible)
+
+        # Short hand loss (< DETACH_GRACE) keeps ATTACHED
+        for _ in range(4):  # 0.16s < 0.40s
+            mgr.update(0.04, [], [])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
+
+        # Hand returns, then new pinch starts while ATTACHED -> old fast-dissolves, new is SUMMONING
+        mgr.update(0.04, [st_none], [])
+        mgr.update(0.04, [st_pinch], [ev_start])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.SUMMONING)
+        self.assertGreaterEqual(len(mgr._hand_effects[0].dissolving_strings), 1)
+
+        # Release -> bind -> attach, then FIST dismisses to DISSOLVING -> INACTIVE
+        mgr.update(0.04, [st_none], [ev_end])
+        for _ in range(steps_bind):
+            mgr.update(0.04, [st_none], [])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
+
+        ev_fist = GestureEvent(
+            hand_id=0,
+            event_type=GestureEventType.FIST,
+            gesture=GestureType.FIST,
+            palm_center=far_pt,
+            palm_size=90.0,
+            pinch_point=far_pt,
+            index_tip=far_pt,
+        )
+        mgr.update(0.04, [st_none], [ev_fist])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.DISSOLVING)
+
+        for _ in range(int(round(DISSOLVE_DURATION / 0.05)) + 5):
+            mgr.update(0.05, [], [])
+        self.assertEqual(len(mgr._hand_effects), 0)
+
+        # Prolonged hand loss (> DETACH_GRACE) also dissolves attached string
+        mgr.update(0.04, [st_pinch], [ev_start])
+        mgr.update(0.04, [st_none], [ev_end])
+        for _ in range(steps_bind):
+            mgr.update(0.04, [st_none], [])
+        self.assertEqual(mgr._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
+        for _ in range(int(round((DETACH_GRACE + DISSOLVE_DURATION) / 0.05)) + 6):
+            mgr.update(0.05, [], [])
+        self.assertEqual(len(mgr._hand_effects), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

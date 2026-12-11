@@ -64,6 +64,50 @@ class TestCirclePortalRegression(unittest.TestCase):
         self.assertEqual(rec.active_spell, MysticSpell.MIRROR_DIMENSION)
         self.assertTrue(fx.mirror_dimension.fade.active)
 
+    def test_pinch_bind_attached_then_circle_opens_portal(self) -> None:
+        from effects.energy_string import BIND_DURATION, EnergyStringState
+
+        rec = GestureRecognizer(debounce_frames=3)
+        fx = EffectsManager()
+        t = 1.0
+
+        # 1. Pinch and pull
+        pinch_det = wrap_detection(make_pose("PINCH", scale=90.0, offset=(260.0, 240.0)), hand_id=0)
+        for _ in range(5):
+            t += 0.04
+            states, evs = rec.update([pinch_det], timestamp=t)
+            fx.update(0.04, states, evs)
+        self.assertEqual(fx._hand_effects[0].energy_string.state, EnergyStringState.SUMMONING)
+
+        # 2. Release pinch and wait for BINDING -> ATTACHED
+        none_det = wrap_detection(make_pose("POINT", scale=90.0, offset=(320.0, 240.0)), hand_id=0)
+        # Transition out of PINCH (exit debounce ~0.25s)
+        for _ in range(8):
+            t += 0.04
+            states, evs = rec.update([none_det], timestamp=t)
+            fx.update(0.04, states, evs)
+        for _ in range(int(round(BIND_DURATION / 0.04)) + 3):
+            t += 0.04
+            states, evs = rec.update([none_det], timestamp=t)
+            fx.update(0.04, states, evs)
+        self.assertEqual(fx._hand_effects[0].energy_string.state, EnergyStringState.ATTACHED)
+
+        # 3. Draw a circle with the same hand while string is ATTACHED -> portal must open!
+        cx, cy, radius = 320.0, 240.0, 110.0
+        circle_fired = False
+        for i in range(42):
+            t += 1.0 / 30.0
+            theta = (i / 40.0) * math.tau
+            offset = (cx + radius * math.cos(theta), cy + radius * math.sin(theta))
+            det = wrap_detection(make_pose("POINT", scale=90.0, offset=offset), hand_id=0)
+            states, evs = rec.update([det], timestamp=t)
+            fx.update(1.0 / 30.0, states, evs)
+            if any(ev.event_type == GestureEventType.CIRCLE_COMPLETE for ev in evs):
+                circle_fired = True
+
+        self.assertTrue(circle_fired)
+        self.assertTrue(fx.has_active_portal())
+
 
 if __name__ == "__main__":
     unittest.main()
