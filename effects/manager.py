@@ -302,14 +302,23 @@ class EffectsManager:
                         elif fx.channel_grace <= dt:
                             fx.channel.deactivate()
 
-                    # Basic energy string: visible while PINCH is held, hidden on release
-                    if st.confirmed_gesture == GestureType.PINCH:
+                    # Energy string: visible while PINCH is held, hidden on release
+                    # DISABLED while circle is being drawn (POINT with active circle trail)
+                    circle_being_drawn = (
+                        st.confirmed_gesture == GestureType.POINT
+                        and st.circle_trajectory
+                        and len(st.circle_trajectory) >= 2
+                    )
+
+                    if st.confirmed_gesture == GestureType.PINCH and not circle_being_drawn:
                         if fx.pinch_anchor is None:
                             fx.pinch_anchor = st.pinch_point
+                        # anchor = fixed pinch start point, target = current pinch point (moves with hand)
                         fx.energy_string.activate(fx.pinch_anchor, st.pinch_point, st.palm_size)
                     else:
                         fx.energy_string.deactivate()
-                        fx.pinch_anchor = None
+                        if st.confirmed_gesture != GestureType.PINCH:
+                            fx.pinch_anchor = None
 
                 # Time-based particle spawning for POINT/SLING_RING
                 if st.confirmed_gesture == GestureType.POINT or spell == MysticSpell.SLING_RING:
@@ -334,8 +343,8 @@ class EffectsManager:
 
                 fx.energy_string.update(
                     dt,
-                    start=fx.pinch_anchor,
-                    end=st.pinch_point,
+                    anchor=fx.pinch_anchor,
+                    target=st.pinch_point,
                 )
 
             # Tick grace timers

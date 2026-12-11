@@ -132,6 +132,7 @@ class AppUIState:
     sticky_banner_timer: float = 0.0
     sticky_reset_reason: str = ""
     sticky_reset_timer: float = 0.0
+    detect_ms: float = 0.0  # MediaPipe detection time in milliseconds
 
     @property
     def sensitivity_name(self) -> str:
@@ -166,6 +167,85 @@ class AppUIState:
                 self.sticky_reset_reason = ""
 
 
+class DetectionThread:
+    """Background thread for MediaPipe hand detection on newest frame only."""
+
+    def __init__(self, detector: HandDetector) -> None:
+        self.detector = detector
+        self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
+        self._result_queue: queue.Queue = queue.Queue(maxsize=1)
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._detect_ms: float = 0.0
+
+    def start(self) -> None:
+        """Start the detection thread."""
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._detection_loop, daemon=True)
+        self._thread.start()
+
+    def _detection_loop(self) -> None:
+        """Background thread: continuously run detection on newest frame."""
+        while not self._stop_event.is_set():
+            try:
+                frame, timestamp_sec, timestamp_ms = self._frame_queue.get(timeout=0.01)
+            except queue.Empty:
+                continue
+
+            start_time = time.perf_counter()
+            if hasattr(self.detector, "running_mode") and self.detector.running_mode == "VIDEO":
+                detections = self.detector.detect(
+                    frame,
+                    timestamp_ms=timestamp_ms,
+                    timestamp_sec=timestamp_sec,
+                )
+            else:
+                detections = self.detector.detect(frame, timestamp_sec=timestamp_sec)
+            elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+            self._detect_ms = elapsed_ms
+
+            # Keep only the latest result
+            try:
+                self._result_queue.put_nowait(detections)
+            except queue.Full:
+                try:
+                    self._result_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                self._result_queue.put_nowait(detections)
+
+    def submit_frame(self, frame: np.ndarray, timestamp_sec: float, timestamp_ms: int) -> bool:
+        """Submit a frame for detection (non-blocking, keeps only latest)."""
+        try:
+            self._frame_queue.put_nowait((frame, timestamp_sec, timestamp_ms))
+            return True
+        except queue.Full:
+            try:
+                self._frame_queue.get_nowait()
+            except queue.Empty:
+                pass
+            self._frame_queue.put_nowait((frame, timestamp_sec, timestamp_ms))
+            return True
+
+    def get_detections(self) -> tuple[bool, list[HandDetection]]:
+        """Get the latest detection results (non-blocking)."""
+        try:
+            detections = self._result_queue.get_nowait()
+            return True, detections
+        except queue.Empty:
+            return False, []
+
+    def get_detect_ms(self) -> float:
+        """Get the last detection time in milliseconds."""
+        return self._detect_ms
+
+    def stop(self) -> None:
+        """Stop the detection thread."""
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
 class ThreadedWebcamCapture:
     """Threaded webcam capture with minimal latency (CAP_PROP_BUFFERSIZE=1)."""
 
@@ -186,7 +266,7 @@ class ThreadedWebcamCapture:
         self.buffer_size = buffer_size
 
         self._cap: Optional[cv2.VideoCapture] = None
-        self._frame_queue: queue.Queue = queue.Queue(maxsize=2)
+        self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._opened = False
@@ -247,10 +327,13 @@ class ThreadedWebcamCapture:
                     pass
                 self._frame_queue.put_nowait(frame)
 
-    def read(self) -> tuple[bool, Optional[np.ndarray]]:
-        """Get the latest frame (non-blocking if queue empty)."""
+    def read(self, timeout: float = 0.0) -> tuple[bool, Optional[np.ndarray]]:
+        """Get the latest frame (optionally waiting briefly for the next frame)."""
         try:
-            frame = self._frame_queue.get_nowait()
+            if timeout > 0.0:
+                frame = self._frame_queue.get(timeout=timeout)
+            else:
+                frame = self._frame_queue.get_nowait()
             return True, frame
         except queue.Empty:
             return False, None
@@ -339,6 +422,8 @@ def process_frame(
     timestamp_sec: Optional[float] = None,
     timestamp_ms: Optional[int] = None,
     timestamp: Optional[float] = None,
+    detection_thread: Optional["DetectionThread"] = None,
+    ui_state: Optional[AppUIState] = None,
 ) -> tuple[np.ndarray, list[HandDetection], list[HandGestureState]]:
     """Run one full pipeline step: mirror -> detect/smooth -> gestures -> effects."""
     working = cv2.flip(frame, 1) if mirror else frame.copy()
@@ -351,14 +436,26 @@ def process_frame(
             else (timestamp_ms / 1000.0 if timestamp_ms is not None else None)
         )
     )
-    if timestamp_ms is not None and hasattr(detector, "running_mode"):
-        detections = detector.detect(
-            working,
-            timestamp_ms=timestamp_ms,
-            timestamp_sec=eff_ts_sec,
-        )
+
+    # Use detection thread if available (for MediaPipe VIDEO mode)
+    if detection_thread is not None and hasattr(detector, "running_mode") and detector.running_mode == "VIDEO":
+        detection_thread.submit_frame(working, eff_ts_sec, timestamp_ms or int(eff_ts_sec * 1000))
+        has_results, detections = detection_thread.get_detections()
+        if not has_results:
+            detections = []
+        if ui_state is not None:
+            ui_state.detect_ms = detection_thread.get_detect_ms()
     else:
-        detections = detector.detect(working, timestamp_sec=eff_ts_sec)
+        # Fallback to synchronous detection (YOLO or MediaPipe IMAGE mode)
+        if timestamp_ms is not None and hasattr(detector, "running_mode"):
+            detections = detector.detect(
+                working,
+                timestamp_ms=timestamp_ms,
+                timestamp_sec=eff_ts_sec,
+            )
+        else:
+            detections = detector.detect(working, timestamp_sec=eff_ts_sec)
+
     hand_states, events = recognizer.update(detections, timestamp=eff_ts_sec)
 
     if show_effects:
@@ -445,6 +542,19 @@ def draw_hud(
         2,
         cv2.LINE_AA,
     )
+
+    # Detection time readout in debug mode
+    if ui.show_debug and ui.detect_ms > 0:
+        cv2.putText(
+            frame,
+            f"DETECT: {ui.detect_ms:.1f}ms",
+            (14, 108),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 200, 100),
+            1,
+            cv2.LINE_AA,
+        )
 
     if hand_states:
         active_st = hand_states[0]
@@ -876,6 +986,13 @@ def run_app(
     effects = EffectsManager()
     calibrator = HandCalibrator()
 
+    # Create detection thread for MediaPipe VIDEO mode (runs detection on newest frame only)
+    detection_thread: Optional[DetectionThread] = None
+    if backend_key == "mediapipe" and hasattr(detector, "running_mode") and detector.running_mode == "VIDEO":
+        detection_thread = DetectionThread(detector)
+        detection_thread.start()
+        print("MediaPipe detection thread started.")
+
     # Use threaded webcam capture for low latency
     cap = ThreadedWebcamCapture(
         camera_index=camera_index,
@@ -886,6 +1003,8 @@ def run_app(
         buffer_size=1,
     )
     if not cap.start():
+        if detection_thread:
+            detection_thread.stop()
         return False
 
     print("Doctor Strange Hand Magic active. Press 'q' to quit.")
@@ -898,12 +1017,11 @@ def run_app(
             if cap.has_failed:
                 print(f"ERROR: {cap.error_message or 'Camera capture failed.'}")
                 break
-            ret, frame = cap.read()
+            ret, frame = cap.read(timeout=0.015)
             if not ret or frame is None:
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), ord("Q"), 27):
                     break
-                time.sleep(0.005)
                 continue
 
             now = time.perf_counter()
@@ -928,6 +1046,8 @@ def run_app(
                 show_effects=ui.show_effects,
                 timestamp_sec=timestamp_sec,
                 timestamp_ms=timestamp_ms,
+                detection_thread=detection_thread,
+                ui_state=ui,
             )
 
             if calibrator.update(detections) and calibrator.calibrated:
@@ -965,6 +1085,8 @@ def run_app(
             if key != 255 and not handle_keypress(key, ui, recognizer, calibrator, effects):
                 break
     finally:
+        if detection_thread:
+            detection_thread.stop()
         cap.stop()
         cv2.destroyAllWindows()
         if hasattr(detector, "close"):
